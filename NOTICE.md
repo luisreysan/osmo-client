@@ -46,8 +46,13 @@ endorsed by or sponsored by DJI.
   compensation, image, timelapse and storage commands, and the monitoring tools' algorithms and constants
   (false color bands, zebra and focus peaking thresholds, scope layouts, the .cube LUT layout), the Osmo
   Pocket support (session, H.265 live view, gimbal and zoom commands, the Osmo Pocket 3's formats and
-  gallery) and Multiview's approach (each extra camera on a shared network, a shared record command
-  confirmed per camera) follow that project's code and documentation. No code from it is included here.
+  gallery), the ActiveTrack box commands, and Multiview's approach (each extra camera on a shared network,
+  a shared record command confirmed per camera) follow that project's code and documentation.
+  No code from it is included here.
+
+- **YuNet** by Shiqi Yu — the optional local face detector uses the OpenCV Zoo
+  [YuNet model](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet).
+  The model is included under the MIT License in [client/face_detection_yunet.LICENSE](client/face_detection_yunet.LICENSE).
 
 ## Dependencies
 
@@ -59,6 +64,7 @@ this repository.
 | [bleak](https://github.com/hbldh/bleak) | MIT |
 | [PyAV](https://github.com/PyAV-Org/PyAV) | BSD-3-Clause; its wheels include FFmpeg libraries under their own (L)GPL licenses |
 | [Pillow](https://github.com/python-pillow/Pillow) | MIT-CMU |
+| [opencv-python-headless](https://github.com/opencv/opencv-python) | Apache-2.0 for OpenCV; optional, installed separately for Follow face |
 | [pyvirtualcam](https://github.com/letmaik/pyvirtualcam) | GPL-2.0; optional, not in `requirements.txt`: only for `--vcam` on Windows and macOS, installed separately by the user |
 
 Osmo Client's own code is MIT. With `--vcam` on Windows and macOS it uses pyvirtualcam (GPL-2.0) as a

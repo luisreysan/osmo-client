@@ -117,6 +117,12 @@ from the OpenPocketCine project's notes. Tested with a real Osmo Pocket 3; the P
 tested with this app yet. The Pocket 3's thumbnails and downloads need its own Wi-Fi: on a shared network
 it lists its files but doesn't send them (the Gallery says so, with a button to switch).
 
+On the Pocket 3, the **ActiveTrack** card appears in the live view. In Photo or Video, use **Draw tracking box**
+and drag around a subject. **Stop tracking** clears the target. To enable **Follow face**, install
+`opencv-python-headless>=4.8,<5` with pip in the Python environment that runs Osmo Client, then restart it.
+The app detects the face closest to the centre in the live view locally and sends its box to the camera.
+The camera's ActiveTrack handles movement after the target is selected.
+
 **Osmo Action 4** (tested by a user since 1.6.3, on a Raspberry Pi 4 with Linux): live view (H.265),
 recording, photos, capture modes, status and gallery. It publishes no list of its formats, so since 1.6.5
 the app offers the Action 4's own, from its manual and the tester's camera reports: in Video 4K, 2.7K and

@@ -6,6 +6,7 @@ import asyncio
 import collections
 import concurrent.futures
 import io
+import struct
 import threading
 import time
 import urllib.error
@@ -25,6 +26,7 @@ from .downloads import Downloader, default_download_dir
 from .library import MediaCache
 from .multiview import MAX_EXTRA, Tile
 from .state import CameraState
+from .tracking import FACE_DETECTION_AVAILABLE, find_face
 
 
 # Thumbnails narrower than this (the Osmo Pocket 3 keeps 90 × 90 ones) are made from the camera's larger
@@ -86,6 +88,9 @@ class App:
         self.settings_due = threading.Event()  # read the settings back now (after a mode switch)
         self.video_grace = 0.0                 # monotonic() until which a pause in the video is expected
         self.recovery: str | None = None       # what the live view watchdog is doing (for the page)
+        self._tracking_lock = threading.Lock()
+        self._tracking_id = 0
+        self._tracking = None                # (datalink, timestamp, camera-confirmed lock)
         # Osmo Pocket controls held from the page: refreshed by it while held, stopped when it goes quiet
         self._stick = (0.0, 0.0)               # tilt, pan in -1..1
         self._stick_seen = 0.0
@@ -237,6 +242,11 @@ class App:
             if self.datalink is not None and self.state.connected and not self.state.in_playback():
                 try:
                     self.read_settings()
+                    with self._tracking_lock:
+                        if self.tracking_available():
+                            self.read_tracking()
+                        else:
+                            self._tracking = None
                 except Exception as error:  # noqa: BLE001 - never let this thread die
                     log(f"Reading the settings failed: {error}")
 
@@ -311,6 +321,61 @@ class App:
         if action == "speed" and value in cam.GIMBAL_SPEEDS:
             return self.request(0x04, 0x50, bytes((0, 5, 1, cam.GIMBAL_SPEEDS[value])), receiver=ADDR_GIMBAL)
         return {"ok": False, "error": "unknown gimbal action"}
+
+    def tracking_available(self) -> bool:
+        state = self.state.snapshot()
+        return (self.pocket_model() == cam.POCKET3 and self.link == "on"
+                and state["connected"] and not state["playback"] and not state["media_mode"]
+                and state["capture_mode"] in (cam.MODE_VIDEO, *cam.PHOTO_MODES))
+
+    def read_tracking(self) -> None:
+        link = self.datalink
+        result = self.request(0x02, 0xA5, b"\x00", timeout=0.6, quiet=True)
+        reply = bytes.fromhex(result.get("reply", ""))
+        if reply[:4] in (b"\x00\x00\x00\x00", b"\x00\x01\x00\x00") and self.datalink is link:
+            self._tracking = (link, time.monotonic(), bool(reply[1]))
+
+    def set_tracking(self, action: str, region: tuple[float, ...] = ()) -> dict:
+        with self._tracking_lock:
+            if not self.tracking_available():
+                return {"ok": False, "error": "ActiveTrack is available in Photo and Video"}
+            link = self.datalink
+            payload = bytes(21)
+            if action != "stop":
+                with self.frame_cond:
+                    frame, seq, age = self.latest_frame, self.frame_seq, time.monotonic() - self.last_frame
+                if frame is None or age > 2:
+                    return {"ok": False, "error": "Live view is unavailable"}
+                if action == "face":
+                    try:
+                        box = find_face(frame)
+                        for _ in range(2):
+                            if box is not None:
+                                break
+                            with self.frame_cond:
+                                if not self.frame_cond.wait_for(lambda: self.frame_seq > seq, timeout=0.35):
+                                    break
+                                frame, seq = self.latest_frame, self.frame_seq
+                            if self.datalink is not link or frame is None:
+                                break
+                            box = find_face(frame)
+                    except (ImportError, RuntimeError):
+                        return {"ok": False, "error": "Face detector unavailable. Use Draw tracking box."}
+                    if box is None:
+                        return {"ok": False, "error": "No clear face in the live view. Try again or choose Draw tracking box."}
+                else:
+                    left, top, right, bottom = region
+                    box = ((left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
+                if self.datalink is not link or not self.tracking_available():
+                    return {"ok": False, "error": "Camera changed. Try again."}
+                self._tracking_id = self._tracking_id % 65535 + 1
+                payload = struct.pack("<3sH4f", b"\x01\x00\x00", self._tracking_id, *box)
+            self.video_grace = max(self.video_grace, time.monotonic() + 4)
+            result = self.request(0x02, 0xA6, payload)
+            if result["ok"]:
+                self._tracking = None
+                self.settings_due.set()
+            return result
 
     def set_stick(self, tilt: float, pan: float) -> None:
         """Hold the stick at (tilt, pan); (0, 0) releases it. The page repeats this while a control is
@@ -660,6 +725,9 @@ class App:
         if snap.get("capture_mode") is not None:
             snap["capture_mode_name"] = cam.mode_name(snap["capture_mode"], pocket)
         settings = snap.get("settings") or {}
+        tracking = self._tracking
+        tracking_active = (tracking[2] if tracking and tracking[0] is self.datalink
+                           and time.monotonic() - tracking[1] < 8 else None)
         snap["pocket"] = None if pocket is None else {
             "model_id": pocket,
             "gimbal": self.state.gimbal(),
@@ -667,6 +735,8 @@ class App:
             "zoom_stops": cam.zoom_stops(pocket, settings.get("resolution_code"), snap.get("capture_mode")),
             "facing": self.state.facing_now(),
             "selfie_flip": settings.get("selfie_flip"),
+            "tracking": tracking_active,
+            "face_tracking": pocket == cam.POCKET3 and FACE_DETECTION_AVAILABLE,
         }
         snap["home"] = self.home
         tiles = [t.snapshot() for t in list(self.tiles.values())]

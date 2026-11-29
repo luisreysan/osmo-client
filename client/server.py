@@ -312,6 +312,25 @@ def start_server(app: App, port: int) -> ThreadingHTTPServer:
                     self._bad("exposure compensation is -9 to +9 thirds of a stop")
                 else:
                     self._json(app.set_setting(0x2E, bytes((cam.EV_ZERO + thirds,))))
+            elif path == "/api/tracking":
+                try:
+                    body = self._body()
+                    action = body["action"]
+                    if action not in ("face", "box", "stop"):
+                        raise ValueError
+                    region = ()
+                    if action == "box":
+                        region = tuple(float(body[key]) for key in ("left", "top", "right", "bottom"))
+                        if not all(0 <= coordinate <= 1 for coordinate in region):
+                            raise ValueError
+                        left, top, right, bottom = region
+                        if right - left < 0.09 or bottom - top < 0.09:
+                            self._bad("Draw a larger box around the subject")
+                            return
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    self._bad("expected face, box with normalized coordinates, or stop")
+                    return
+                self._json(app.set_tracking(action, region))
             elif path in ("/api/gimbal", "/api/gimbal/stick", "/api/zoom"):
                 if app.pocket_model() is None:
                     self._bad("only on Osmo Pocket cameras")

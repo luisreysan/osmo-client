@@ -805,6 +805,13 @@ about every 50 ms while held, then **one** centred packet: a stream of centred p
 Past ±165° of pan (turned 180°) left and right swap. The attitude comes as `04/05` (50 bytes): pan i16 at
 4, tilt = −i16 at 20 (0.1°), mode = byte 6 >> 6 (0 direction lock, 1 FPV, 2 follow).
 
+**ActiveTrack** (Pocket 3 Photo and Video), command set `0x02` → `0x01`: send `0xA6` with prefix
+`01 00 00`, a nonzero little-endian u16 target id, then four little-endian float32 values
+(centre x, centre y, width, height, normalized to the live picture). Send 21 zero bytes to clear.
+Poll `0xA5 [00]`: replies start `00 01 00 00` when locked and `00 00 00 00` when idle.
+The UI mirrors the selected x coordinates back into live picture space before sending the box.
+See the [OpenPocketCine command catalog](https://opencapture.org/openpocketcine/docs/protocol/commands/).
+
 **Zoom**, `02/B8` → `0x01`: `0A 4E <lens u16>` goes to a factor (lens = 217 × factor: 1× 217, 3× 651,
 12× 2604); `01 <rate 48-4E> <01 in, 00 out> 00` while held, `FF 00 00 00` to stop. Read back from the
 `cam_lens_state` topic (u16 at 14). Stops: Pocket 3 and 4 1×/2×/4× (Pocket 3: up to 2× at 4K, 3× at 2.7K,

@@ -90,6 +90,11 @@
   /* viewer */
   .viewer { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: var(--radius); overflow: hidden;
             border: 1px solid var(--border); }
+  .viewer.selecting-target { cursor: crosshair; touch-action: none; user-select: none; }
+  .tracking-box { position: absolute; border: 2px solid #62e9a3; background: rgba(98, 233, 163, .13);
+                  box-shadow: 0 0 0 1px #173827; pointer-events: none; z-index: 5; }
+  .tracking-box.small { border-color: #ffca70; }
+  .tracking-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
   .viewer img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .hud { position: absolute; top: 12px; display: flex; gap: 8px; align-items: center; }
   .hud.left { left: 12px; } .hud.right { right: 12px; }
@@ -465,7 +470,8 @@
 <main>
   <section>
     <div class="viewer">
-      <img id="view" alt="Camera live view">
+      <img id="view" alt="Camera live view" draggable="false">
+      <div id="trackingBox" class="tracking-box" hidden aria-hidden="true"></div>
       <div class="flash" id="flash"></div>
       <div class="hud left"><span class="tag" id="recTag" hidden></span></div>
       <div class="stall" id="stall" hidden><b>NO VIDEO</b><span id="stallText">holding the last picture</span></div>
@@ -586,6 +592,16 @@
       </div>
       <p class="note" id="pocketNote">Hold the arrows (or the arrow keys; Shift: faster) to move the gimbal, C recenters.
         + and − zoom while held.</p>
+    </div>
+
+    <div class="card" id="trackingCard" hidden>
+      <h3>ActiveTrack</h3>
+      <div class="tracking-buttons">
+        <button class="btn" id="trackFace">Follow face</button>
+        <button class="btn" id="trackPoint" aria-pressed="false">Draw tracking box</button>
+        <button class="btn" id="trackStop">Stop tracking</button>
+      </div>
+      <p class="note" id="trackState" role="status"></p>
     </div>
 
     <div class="card">
@@ -1045,6 +1061,7 @@ const GIMBAL_MODE_LABEL = { follow: 'Follow', fpv: 'FPV', direction_lock: 'Direc
 function renderPocket(s) {
   const pk = s && s.pocket, on = !!pk && ready();
   $('pocketCard').hidden = !pk;
+  renderTracking(s);
   if (!pk) return;
   for (const b of $('pocketCard').querySelectorAll('button')) b.disabled = !on;
   $('gMode').disabled = $('gSpeed').disabled = !on;
@@ -1071,6 +1088,128 @@ function renderPocket(s) {
 // ---- monitoring tools (monitor.js): scopes, assists, guides and a display LUT over the live view
 const viewer = $('view').parentElement;
 Monitor.init(viewer, $('view'));
+let pickingTarget = false;
+let trackingDrag = null;
+let trackingHint = '';
+const TRACK_MIN_SIDE = 0.09;
+const canTrack = s => ready() && !s.media_mode && s.pocket?.model_id === 0x20
+  && [0x01, 0x05, 0x17].includes(s.capture_mode);
+const canPickTarget = s => canTrack(s) && s.video_age != null && s.video_age < 2;
+
+function renderTracking(s) {
+  $('trackingCard').hidden = s?.pocket?.model_id !== 0x20;
+  const enabled = canTrack(s), live = canPickTarget(s);
+  if (!live) {
+    pickingTarget = false;
+    clearTrackingDrag();
+  }
+  viewer.classList.toggle('selecting-target', pickingTarget);
+  $('trackPoint').setAttribute('aria-pressed', String(pickingTarget));
+  $('trackFace').hidden = !s?.pocket?.face_tracking;
+  $('trackFace').disabled = $('trackPoint').disabled = !live || busy;
+  $('trackStop').disabled = !enabled || busy;
+  const active = s?.pocket?.tracking;
+  $('trackState').textContent = pickingTarget ? (trackingHint || 'Drag a box around the subject in the live view.')
+    : !enabled ? 'Available in Photo and Video when the camera is connected.'
+    : active === true ? 'Tracking subject'
+    : active === false ? (live ? 'Tracking off' : 'Waiting for live view')
+    : 'Waiting for camera status';
+}
+
+function changeTracking(action, point = {}) {
+  pickingTarget = false;
+  clearTrackingDrag();
+  const label = action === 'stop' ? 'Stop requested' : 'Tracking requested';
+  return postJSON('/api/tracking', { action, ...point }, label);
+}
+$('trackFace').onclick = () => changeTracking('face');
+$('trackStop').onclick = () => changeTracking('stop');
+$('trackPoint').onclick = () => {
+  pickingTarget = !pickingTarget;
+  trackingHint = '';
+  clearTrackingDrag();
+  renderTracking(S);
+};
+
+function clearTrackingDrag() {
+  const pointer = trackingDrag?.pointer;
+  trackingDrag = null;
+  $('trackingBox').hidden = true;
+  if (pointer != null && viewer.hasPointerCapture(pointer)) viewer.releasePointerCapture(pointer);
+}
+
+function trackingImageBounds() {
+  const image = $('view'), bounds = image.getBoundingClientRect();
+  if (!image.naturalWidth || !image.naturalHeight) return null;
+  const scale = Math.min(bounds.width / image.naturalWidth, bounds.height / image.naturalHeight);
+  const width = image.naturalWidth * scale, height = image.naturalHeight * scale;
+  return { left: bounds.left + (bounds.width - width) / 2,
+           top: bounds.top + (bounds.height - height) / 2, width, height };
+}
+
+function trackingPointer(e, bounds) {
+  return { x: (e.clientX - bounds.left) / bounds.width, y: (e.clientY - bounds.top) / bounds.height };
+}
+
+function updateTrackingDrag(e) {
+  const bounds = trackingImageBounds();
+  if (!bounds || e.pointerId !== trackingDrag?.pointer) return null;
+  const end = trackingPointer(e, bounds);
+  const clamp = value => Math.min(1, Math.max(0, value));
+  const { x, y } = trackingDrag.start;
+  const left = Math.min(x, clamp(end.x)), right = Math.max(x, clamp(end.x));
+  const top = Math.min(y, clamp(end.y)), bottom = Math.max(y, clamp(end.y));
+  const width = right - left, height = bottom - top;
+  const largeEnough = width >= TRACK_MIN_SIDE && height >= TRACK_MIN_SIDE;
+  const box = $('trackingBox'), outer = viewer.getBoundingClientRect();
+  box.hidden = false;
+  box.classList.toggle('small', !largeEnough);
+  box.style.left = (bounds.left - outer.left - viewer.clientLeft + left * bounds.width) + 'px';
+  box.style.top = (bounds.top - outer.top - viewer.clientTop + top * bounds.height) + 'px';
+  box.style.width = width * bounds.width + 'px';
+  box.style.height = height * bounds.height + 'px';
+  return { left, right, top, bottom, largeEnough };
+}
+
+viewer.addEventListener('pointerdown', e => {
+  if (!pickingTarget || !canPickTarget(S) || busy || trackingDrag || e.button !== 0) return;
+  const bounds = trackingImageBounds();
+  if (!bounds) return;
+  const start = trackingPointer(e, bounds);
+  if (start.x < 0 || start.x > 1 || start.y < 0 || start.y > 1) return;
+  e.preventDefault();
+  trackingHint = '';
+  renderTracking(S);
+  trackingDrag = { pointer: e.pointerId, start };
+  viewer.setPointerCapture(e.pointerId);
+  updateTrackingDrag(e);
+});
+viewer.addEventListener('pointermove', updateTrackingDrag);
+viewer.addEventListener('pointerup', e => {
+  const box = updateTrackingDrag(e);
+  if (!box) return;
+  clearTrackingDrag();
+  if (!canPickTarget(S) || busy) return;
+  if (!box.largeEnough) {
+    trackingHint = 'Draw a larger box around the subject.';
+    renderTracking(S);
+    return;
+  }
+  let { left, right, top, bottom } = box;
+  if (viewer.classList.contains('mirrored')) [left, right] = [1 - right, 1 - left];
+  changeTracking('box', { left, right, top, bottom });
+});
+for (const type of ['pointercancel', 'lostpointercapture']) {
+  viewer.addEventListener(type, e => {
+    if (e.pointerId === trackingDrag?.pointer) clearTrackingDrag();
+  });
+}
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !pickingTarget) return;
+  pickingTarget = false;
+  clearTrackingDrag();
+  renderTracking(S);
+});
 // ---- Mirror: the picture shown flipped left to right, on this computer only (remembered per camera; the
 // camera records as it is). Also in Multiview and in saved stills.
 const MIRROR_KEY = 'osmo-client.mirror';
@@ -1121,7 +1260,7 @@ $('monStill').onclick = async () => {
   a.click();
   activity(`Still saved (${a.download})`, 'ok');
 };
-viewer.addEventListener('dblclick', toggleFullScreen);
+viewer.addEventListener('dblclick', () => { if (!pickingTarget && !busy) toggleFullScreen(); });
 const MON_SELECTS = { mZebra: ['zebraLevel', Number], mZebraStyle: ['zebraStyle', String], mPeak: ['peakLevel', String], mPeakColor: ['peakColor', String],
                       mGrid: ['grid', String], mFrame: ['frame', String], mLutMode: ['lutMode', String] };
 for (const [id, [key, type]] of Object.entries(MON_SELECTS)) $(id).onchange = e => Monitor.set(key, type(e.target.value));

@@ -18,6 +18,7 @@ See docs/PROTOCOL.md for the details.
 
 from __future__ import annotations
 
+import datetime
 import os
 import random
 import socket
@@ -30,11 +31,11 @@ from enum import IntEnum
 from functools import reduce
 from pathlib import Path
 
-from .duml import FLAG_REPLY, FLAG_REQUEST, Message, parse_all
+from .duml import FLAG_REPLY, FLAG_REQUEST, FrameReader, Message, parse_all
 from .nal import CODEC_NAMES, H264, parameter_sets, picture_kind
 from .protocol import (ADDR_APP, ADDR_CAMERA, ADDR_ENCODER_1, ADDR_ENCODER_2, ADDR_GIMBAL_APP, ADDR_LIVEVIEW,
-                       ADDR_LIVEVIEW_POCKET, ADDR_TOPICS,
-                       APP_INFO_REPLY, CAMERA_HOST, DATALINK_PORT, ENCODER_REGISTER, POKE_PORT,
+                       ADDR_LIVEVIEW_POCKET, ADDR_POCKET2_WIFI, ADDR_SESSION, ADDR_TOPICS,
+                       APP_INFO_REPLY, CAMERA_HOST, DATALINK_PORT, ENCODER_REGISTER, POCKET2_TCP_PORT, POKE_PORT,
                        REGISTER_PAYLOAD, pairing_message, topic_subscription)
 from .util import log
 
@@ -113,8 +114,16 @@ def handshake_body(base_seq: int) -> bytes:
     return body + _HANDSHAKE_TAIL
 
 
-def ack_body(video: int, data: int, extra: int) -> bytes:
-    return b"".join(struct.pack("<HH4x", cursor, cursor) for cursor in (video, data, extra)) + bytes(2)
+def ack_body(video: int, data: int, extra: int, extra_hi: int | None = None) -> bytes:
+    hi = extra if extra_hi is None else extra_hi
+    return struct.pack("<HH4xHH4xHH4x2x", video, video, data, data, extra, hi)
+
+
+def _pocket2_datetime_payload() -> bytes:
+    """02/54 Camera Date/Time Set payload: <year u16 LE><month><day><hour><min><sec><tz_min i16 LE>."""
+    now = datetime.datetime.now().astimezone()
+    offset = int((now.utcoffset() or datetime.timedelta()).total_seconds() // 60)
+    return struct.pack("<HBBBBBh", now.year, now.month, now.day, now.hour, now.minute, now.second, offset)
 
 
 def poke(host: str = CAMERA_HOST) -> None:
@@ -132,6 +141,17 @@ def picture_header_size(data: bytes) -> int:
     """Length of the picture header at the start of `data` (see PICTURE_MAGIC)."""
     size = data[8] & 0x3F
     return size if PICTURE_HEADER_MIN <= size <= len(data) else PICTURE_HEADER_SIZE
+
+
+def _picture_header(data: bytes) -> tuple[int, bool]:
+    """Size announced by a PICTURE_MAGIC header and whether the access unit is video.
+
+    Most Osmo cameras store a u32 LE size at [4:8]. The Osmo Pocket 2 puts 0xFF at byte 6 and the
+    high byte of a 24-bit size at byte 7, with the stream type at byte 9 (0x11 = H.264 video,
+    0x24 = AAC audio)."""
+    if data[6] == 0xFF:
+        return data[4] | (data[5] << 8) | (data[7] << 16), data[9] == 0x11
+    return int.from_bytes(data[4:8], "little"), True
 
 
 def strip_private_sei(unit: bytes) -> bytes:
@@ -171,6 +191,7 @@ class _FrameAssembler:
         self._join = join
         self._data = bytearray()
         self._need = 0                        # bytes still missing from the current picture
+        self._skip = 0                        # bytes still to skip from a non-video access unit (Pocket 2 audio)
         self._headers = False                 # this camera sends picture headers
         self._group: int | None = None        # without headers: group being joined
         self._finished: int | None = None     # without headers: group handed on last (late packets dropped)
@@ -200,13 +221,25 @@ class _FrameAssembler:
         if data[:4] == PICTURE_MAGIC and len(data) >= PICTURE_HEADER_MIN:
             if self._data:
                 self.finish(short=True)       # the previous picture never completed
-            elif lost and not self._dropping:
+            elif lost and not self._dropping and not self._skip:
                 self._lost()                  # whole packets (a small picture?) went missing in between
             self._dropping = False
+            self._skip = 0
             self._headers = True
-            self._need = int.from_bytes(data[4:8], "little")
-            self._first_packet = now
+            size, is_video = _picture_header(data)
             data = data[picture_header_size(data):]
+            if not is_video:                  # non-video access unit (e.g. Pocket 2 AAC audio, type 0x24)
+                self._skip = max(0, size - len(data))
+                return
+            self._need = size
+            self._first_packet = now
+        elif self._skip:
+            if lost:
+                self._skip = 0
+                self._dropping = True
+                return
+            self._skip = max(0, self._skip - len(data))
+            return
         elif self._need:
             if lost:
                 self.finish(short=True)       # the rest of this picture can't be placed: drop it
@@ -311,10 +344,12 @@ class Datalink:
         # the previous data packet, so acks must not advance their sequence.
         self._link_seq = 0
         self._data_seq = 0
-        self._data_count = 0
+        self._data_count = 1 if liveview == "pocket2" else 0
+        self._last_data_seq = self._base_seq
         self._message_seq = 0xA000
-        self._cursors = [0, self._base_seq, self._base_seq]   # video, data, extra: echoed in every ack
+        self._cursors = [self._base_seq if liveview == "pocket2" else 0, self._base_seq, self._base_seq]
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._tcp_sock: socket.socket | None = None
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RECEIVE_BUFFER)
         except OSError:
@@ -356,20 +391,24 @@ class Datalink:
     # ---- sending
     def _send_link(self, kind: int, body: bytes) -> None:
         with self._lock:
-            packet = link_packet(kind, self._session, self._link_seq, body)
+            seq = 0 if self.liveview == "pocket2" else self._link_seq
+            packet = link_packet(kind, self._session, seq, body)
             self._sock.sendto(packet, (self.host, self.port))
             self._record(1, packet)
-            self._link_seq = (self._link_seq + SEQ_STEP) & 0xFFFF
+            if self.liveview != "pocket2":
+                self._link_seq = (self._link_seq + SEQ_STEP) & 0xFFFF
 
     def _send_data(self, message: Message) -> None:
         with self._lock:
             seq = self._data_seq
-            routing = struct.pack("<HH4xBB2x", (seq - SEQ_STEP) & 0xFFFF, seq, self._data_count & 0xFF, 1)
+            prev = self._cursors[2] if self.liveview == "pocket2" else (seq - SEQ_STEP) & 0xFFFF
+            routing = struct.pack("<HH4xBB2x", prev, seq, self._data_count & 0xFF, 1)
             packet = link_packet(Packet.DATA, self._session, seq, routing + message.encode())
             self._sock.sendto(packet, (self.host, self.port))
             self._record(1, packet)
             self._unacked.append((seq, packet, time.monotonic()))
             del self._unacked[:-UNACKED_MAX]
+            self._last_data_seq = seq
             self._data_seq = (seq + SEQ_STEP) & 0xFFFF
             self._data_count = (self._data_count + 1) & 0xFF
 
@@ -437,7 +476,7 @@ class Datalink:
                 if len(data) >= 8 and data[6] == Packet.HANDSHAKE:
                     self._link_seq = self._data_seq = (self._base_seq + SEQ_STEP) & 0xFFFF
                     log("Datalink handshake OK")
-                    if self.liveview == "pocket":
+                    if self.liveview in ("pocket", "pocket2"):
                         self._sequence_from_telemetry()
                     return
         raise RuntimeError(f"The camera did not answer the datalink handshake on {self.host}:{self.port}")
@@ -453,7 +492,11 @@ class Datalink:
                 continue
             self._record(0, data)
             if len(data) == 34 and data[6] == Packet.LINK:
-                self._data_seq = (struct.unpack_from("<H", data, 8)[0] + SEQ_STEP) & 0xFFFF
+                base = struct.unpack_from("<H", data, 8)[0]
+                self._data_seq = (base + SEQ_STEP) & 0xFFFF
+                if self.liveview == "pocket2":
+                    self._last_data_seq = base
+                    self._cursors[0] = self._cursors[1] = self._cursors[2] = base
                 return
         log("No status packet from the camera after the handshake; numbering commands from the handshake")
 
@@ -480,6 +523,88 @@ class Datalink:
             except OSError:
                 pass
 
+    def _pocket2_live_ping(self) -> bytes:
+        """Osmo Pocket 2 live-view heartbeat (02->01 00/00 flags=00 [01 00]): piggybacked on Packet.ACK
+        every 0.5 s, this is what starts and sustains the H.264 live view stream on UDP 9004."""
+        with self._lock:
+            seq = self._message_seq
+            self._message_seq = (seq + 1) & 0xFFFF
+        return Message(ADDR_APP, ADDR_CAMERA, seq, 0x00, 0x00, 0x00, b"\x01\x00").encode()
+
+    def _start_pocket2_live_view(self) -> None:
+        """Osmo Pocket 2 startup sequence: wake session, attach gimbal app, sync camera clock (02/54),
+        and ping the Do-It-All Handle Wi-Fi module (07/07). The 00/00 [01 00] live-view trigger rides in
+        _ack_loop() every 0.5 s."""
+        steps = [
+            (0x00, 0x2B, b"\x04\x00", ADDR_SESSION, FLAG_REQUEST),
+            (0x03, 0xDA, bytes.fromhex("05ffffffff"), ADDR_GIMBAL_APP, FLAG_REQUEST),
+            (0x02, 0x54, _pocket2_datetime_payload(), ADDR_CAMERA, FLAG_REQUEST),
+            (0x07, 0x07, b"", ADDR_POCKET2_WIFI, FLAG_REQUEST),
+        ]
+        for cmd_set, cmd_id, payload, receiver, flags in steps:
+            self.send(cmd_set, cmd_id, payload, receiver, flags)
+            time.sleep(0.03)
+        log("Registered and live view requested (Osmo Pocket 2)")
+
+    def _pocket2_tcp_loop(self) -> None:
+        """Osmo Pocket 2 TCP 6001 channel: carries 00/27 media manifests, thumbnails and file downloads
+        after a single 07/45 auth frame to 0x1B (Do-It-All Handle) and a 1 Hz zero-byte keepalive."""
+        auth = Message(ADDR_APP, ADDR_POCKET2_WIFI, 0xFD91, FLAG_REQUEST, 0x07, 0x45, bytes(4)).encode()
+        logged_err = False
+        while not self.stopped.is_set():
+            sock: socket.socket | None = None
+            try:
+                sock = socket.create_connection((self.host, POCKET2_TCP_PORT), timeout=2.0)
+                self._tcp_sock = sock
+                sock.sendall(auth)
+                sock.settimeout(0.25)
+                logged_err = False
+                reader = FrameReader()
+                next_ka = time.monotonic() + 1.0
+                while not self.stopped.is_set():
+                    now = time.monotonic()
+                    if now >= next_ka:
+                        sock.sendall(b"\x00")
+                        next_ka = now + 1.0
+                    try:
+                        chunk = sock.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    if self.on_message:
+                        for msg in reader.feed(chunk):
+                            self.on_message(msg)
+            except OSError as error:
+                if not logged_err and not self.stopped.is_set():
+                    log(f"Osmo Pocket 2 media channel (TCP {POCKET2_TCP_PORT}): {error}")
+                    logged_err = True
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    if self._tcp_sock is sock:
+                        self._tcp_sock = None
+            if not self.stopped.is_set():
+                self.stopped.wait(1.0)
+
+    def _pocket2_presence_loop(self) -> None:
+        tick = 0
+        while not self.stopped.wait(PRESENCE_INTERVAL):
+            tick += 1
+            try:
+                self.send(0x07, 0x07, b"", ADDR_POCKET2_WIFI)
+                if tick % 5 == 0:
+                    self.send(0x00, 0x2B, b"\x04\x00", ADDR_SESSION)
+                if tick % 6 == 0:
+                    self.send(0x03, 0xDA, bytes.fromhex("05ffffffff"), ADDR_GIMBAL_APP)
+                if tick % 60 == 0:
+                    self.send(0x02, 0x54, _pocket2_datetime_payload(), ADDR_CAMERA)
+            except OSError:
+                pass
+
     def _start_live_view(self) -> None:
         self.send(0x00, 0x81, REGISTER_PAYLOAD)                      # register as an app
         for i, name in enumerate(self.topics):
@@ -497,6 +622,9 @@ class Datalink:
         """Ask for the live view again: the camera answers with a fresh keyframe (not an Osmo Pocket 3 whose
         stream runs: see JOIN_WAIT). Never in a loop: each request restarts the encoder (see
         client/watchdog.py)."""
+        if self.liveview == "pocket2":
+            self.send(0x00, 0x00, b"\x01\x00", ADDR_CAMERA, 0x00)
+            return
         self.send(0x09, 0xA8, bytes((0, 4, 2, 0, 0, 0, 0, 0, 0, 0)))
 
     def _trigger_encoder(self) -> None:
@@ -518,9 +646,21 @@ class Datalink:
                 pass
 
     def _ack_loop(self) -> None:
+        tick = 0
+        hs_body = handshake_body(self._base_seq) if self.liveview == "pocket2" else b""
         while not self.stopped.is_set():
             try:
-                self._send_link(Packet.ACK, ack_body(*self._cursors))
+                if self.liveview == "pocket2":
+                    body = ack_body(self._cursors[0], self._cursors[1], self._cursors[2], self._last_data_seq)
+                    if self.start_live_view and tick % 20 == 10:
+                        ping = self._pocket2_live_ping()
+                        body = body[:-2] + struct.pack("<H", len(ping)) + ping
+                    self._send_link(Packet.ACK, body)
+                    tick += 1
+                    if tick % 20 == 0:       # Pocket 2 expects the handshake packet repeated every ~0.5 s
+                        self._send_link(Packet.HANDSHAKE, hs_body)
+                else:
+                    self._send_link(Packet.ACK, ack_body(*self._cursors))
                 self._resend()
             except OSError:
                 pass
@@ -589,10 +729,17 @@ class Datalink:
                 if self.start_live_view:
                     self._start_pocket_live_view()
                 threading.Thread(target=self._presence_loop, daemon=True, name="datalink-presence").start()
+            elif self.liveview == "pocket2":
+                # Osmo Pocket 2: ACKs (with 00/00 [01 00] live-view ping every 0.5 s) run from the start.
+                threading.Thread(target=self._ack_loop, daemon=True, name="datalink-ack").start()
+                if self.start_live_view:
+                    self._start_pocket2_live_view()
+                    threading.Thread(target=self._pocket2_presence_loop, daemon=True, name="datalink-p2-presence").start()
+                    threading.Thread(target=self._pocket2_tcp_loop, daemon=True, name="datalink-p2-tcp").start()
             elif self.start_live_view:
                 self._start_live_view()
             self.ready.set()
-            if self.liveview != "pocket":
+            if self.liveview not in ("pocket", "pocket2"):
                 threading.Thread(target=self._ack_loop, daemon=True, name="datalink-ack").start()
             if self.liveview == "action":
                 threading.Thread(target=self._heartbeat_loop, daemon=True, name="datalink-heartbeat").start()
@@ -600,6 +747,11 @@ class Datalink:
         finally:
             self.stopped.set()
             self._sock.close()
+            if self._tcp_sock is not None:
+                try:
+                    self._tcp_sock.close()
+                except OSError:
+                    pass
             if self._dump is not None:
                 with self._dump_lock:
                     self._dump.close()

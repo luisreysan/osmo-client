@@ -7,7 +7,7 @@
 [![Windows · macOS · Linux](https://img.shields.io/badge/runs%20on-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2d333b?style=for-the-badge)](#requirements)
 [![Python 3.10–3.14](https://img.shields.io/badge/python-3.10%E2%80%933.14-3776ab?style=for-the-badge&logo=python&logoColor=white)](#requirements)
 <br>
-[![Tested with Osmo Nano · Pocket 3 · Action 4](https://img.shields.io/badge/tested%20with-Osmo%20Nano%20%C2%B7%20Pocket%203%20%C2%B7%20Action%204-1a8f42?style=for-the-badge)](#compatibility)
+[![Tested with Osmo Nano · Pocket 2 · Pocket 3 · Action 4](https://img.shields.io/badge/tested%20with-Osmo%20Nano%20%C2%B7%20Pocket%202%20%C2%B7%20Pocket%203%20%C2%B7%20Action%204-1a8f42?style=for-the-badge)](#compatibility)
 [![Buy me a coffee](https://img.shields.io/badge/buy%20me%20a%20coffee-Ko--fi-ff5e5b?style=for-the-badge&logo=kofi&logoColor=white)](https://ko-fi.com/luisreysan)
 
 **[Features](#features)** &nbsp;·&nbsp; **[Compatibility](#compatibility)** &nbsp;·&nbsp; **[Install](#install-and-run)** &nbsp;·&nbsp; **[Webcam output](#use-the-live-view-in-other-programs)** &nbsp;·&nbsp; **[Test your camera](#test-your-camera)** &nbsp;·&nbsp; **[Troubleshooting](#troubleshooting)**
@@ -117,6 +117,11 @@ from the OpenPocketCine project's notes. Tested with a real Osmo Pocket 3; the P
 tested with this app yet. The Pocket 3's thumbnails and downloads need its own Wi-Fi: on a shared network
 it lists its files but doesn't send them (the Gallery says so, with a button to switch).
 
+**Osmo Pocket 2** (requires the **Do-It-All Handle** for Bluetooth and Wi-Fi): tested with a real camera.
+Live view (H.264 720p), capture modes (Photo, Video, Slow-mo, Timelapse, Hyperlapse), exposure, D-Cinelike,
+4K/2.7K/1080p video, 16 MP and 64 MP photos, gimbal and zoom controls, and the gallery (file listing,
+thumbnails, `.LRF` video previews with seeking, and full-resolution downloads over TCP 6001).
+
 **Osmo Action 4** (tested by a user since 1.6.3, on a Raspberry Pi 4 with Linux): live view (H.265),
 recording, photos, capture modes, status and gallery. It publishes no list of its formats, so since 1.6.5
 the app offers the Action 4's own, from its manual and the tester's camera reports: in Video 4K, 2.7K and
@@ -144,7 +149,8 @@ welcome.
 | **Osmo Pocket 3** | ✅ | ✅ | Tested with a real camera: live view, gimbal and zoom, its own formats, gallery, Multiview. |
 | Osmo Pocket 4 |  | ✅ | Live view (H.265), gimbal and zoom, its formats; not tried on a real one yet. |
 | Osmo Pocket 4P |  | ✅ | As the Pocket 4, with its 1×–12× zoom; not tried on a real one yet. |
-| Osmo Pocket 2, Osmo Pocket |  | ❌ | No built-in Wi-Fi or Bluetooth (they need an accessory), and an older connection. |
+| **Osmo Pocket 2** | ✅ | ✅ | Requires the **Do-It-All Handle** (Wi-Fi/BLE). Tested with a real camera: live view (H.264), capture modes, D-Cinelike, gimbal and zoom, gallery. |
+| Osmo Pocket (first model) |  | ❌ | No built-in Wi-Fi or Bluetooth (needs an accessory) and an older connection. |
 | Osmo Action 2 |  | ✅ | Same connection as the Action 4; not tried yet. |
 | Osmo Action 3 |  | ✅ | Same connection as the Action 4; not tried yet. |
 | **Osmo Action 4** | ✅ | ✅ | Tested by [@stvdrag225](https://github.com/stvdrag225) on a Raspberry Pi 4 ([#1](https://github.com/luisreysan/osmo-client/issues/1)): live view, recording, photos, capture modes and its own format menus, gallery. Thank you! |

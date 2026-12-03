@@ -2,9 +2,9 @@
 
 DJI cameras advertise manufacturer data under company id 0x08AA starting with the model id (u16 LE).
 The model ids below come from the MIT-licensed osmosis project (https://github.com/KonradIT/osmosis).
-The Osmo Nano, the Osmo Pocket 3 and the Osmo Action 4 have been tested with Osmo Client; the other Osmo
-models use the same transport and may work fully or in part. The Osmo 360 is excluded (WPA3 Wi-Fi and 360
-video).
+The Osmo Nano, the Osmo Pocket 2 (with Do-It-All Handle), the Osmo Pocket 3 and the Osmo Action 4 have been
+tested with Osmo Client; the other Osmo models use the same transport and may work fully or in part. The Osmo
+360 is excluded (WPA3 Wi-Fi and 360 video).
 """
 
 from __future__ import annotations
@@ -14,19 +14,21 @@ DJI_COMPANY_ID = 0x08AA
 MODELS = {
     0x0010: "Osmo Action 2", 0x0012: "Osmo Action 3", 0x0014: "Osmo Action 4", 0x0015: "Osmo Action 5 Pro",
     0x0017: "Osmo 360", 0x0018: "Osmo Action 6", 0x0019: "Osmo Nano", 0x0020: "Osmo Pocket 3",
-    0x0021: "Osmo Pocket 4", 0x0022: "Osmo Pocket 4P",
+    0x0021: "Osmo Pocket 4", 0x0022: "Osmo Pocket 4P", 0x0087: "Osmo Pocket 2",
 }
-TESTED_MODELS = {0x0014, 0x0019, 0x0020}
+TESTED_MODELS = {0x0014, 0x0019, 0x0020, 0x0087}
 NANO = 0x0019
-POCKETS = {0x0020, 0x0021, 0x0022}     # gimbal and zoom; Pocket 4 / 4P stream H.265
+POCKET2 = 0x0087
+POCKETS = {0x0020, 0x0021, 0x0022, 0x0087}     # gimbal and zoom; Pocket 4 / 4P stream H.265
 # One microSD card and no internal memory: every file downloads from storage 0, whatever its handle says.
-SD_ONLY = {0x0020}
+SD_ONLY = {0x0020, 0x0087}
 UNSUPPORTED_MODELS = {0x0017: "Osmo 360 (WPA3 Wi-Fi and 360° video: not supported)"}
 # Newer adverts carry a product type that refines the model id.
 PRODUCT_TYPES = {218: 0x0022}
-NAME_PREFIXES = ("osmo", "xtra")
+NAME_PREFIXES = ("osmo", "xtra", "djipocket")
 # Adverts without manufacturer data (scan responses): guess the model from the name, most specific first.
-NAME_HINTS = (("pocket4p", 0x0022), ("pocket4", 0x0021), ("pocket3", 0x0020), ("action6", 0x0018),
+NAME_HINTS = (("pocket4p", 0x0022), ("pocket4", 0x0021), ("pocket3", 0x0020), ("djipocket", 0x0087),
+              ("pocket2", 0x0087), ("action6", 0x0018),
               ("action5", 0x0015), ("action4", 0x0014), ("action3", 0x0012), ("action2", 0x0010),
               ("osmo360", 0x0017), ("nano", 0x0019), ("atto", 0x0019), ("edgepro", 0x0015),
               ("edge", 0x0014), ("muse", 0x0020))
@@ -70,8 +72,10 @@ def decode_advert(name: str, manufacturer_data: dict[int, bytes]) -> dict | None
 
 def liveview_mode(model_id: int | None) -> str:
     """How the datalink starts the live view: "nano" (verified on the Osmo Nano), "pocket" for the Osmo
-    Pocket 3 / 4 / 4P, or "action" for every other model: the Nano's commands plus the Action series'
-    (see camlink.datalink)."""
+    Pocket 3 / 4 / 4P, "pocket2" for the Osmo Pocket 2, or "action" for every other model: the
+    Nano's commands plus the Action series' (see camlink.datalink)."""
     if model_id == NANO:
         return "nano"
+    if model_id == POCKET2:
+        return "pocket2"
     return "pocket" if model_id in POCKETS else "action"

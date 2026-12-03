@@ -40,6 +40,8 @@ class Tile:
         self.note: str | None = None         # progress within a step (network join attempts, the search)
         self.error: str | None = None
         self.status: dict | None = None      # last 02/80 push
+        self.shot_params: dict | None = None  # last 02/81 push (Osmo Pocket 2 submodes)
+        self._pocket2_mode: int | None = None
         self.video_grace = 0.0               # monotonic(): a mode change pauses the video until then
         self.last_status = 0.0
         self.battery: dict | None = None
@@ -76,8 +78,12 @@ class Tile:
         elif m.command == (0x02, 0x80):
             self.status = cam.parse_status(m.payload) or self.status
             self.last_status = time.monotonic()
+        elif m.command == (0x02, 0x81):
+            self.shot_params = cam.parse_shot_params(m.payload) or self.shot_params
         elif m.command == (0x0D, 0x02):
             self.battery = cam.parse_battery(m.payload) or self.battery
+        elif m.command == (0x05, 0x06):
+            self.battery = cam.parse_battery_center(m.payload) or self.battery
 
     # ---- commands
     def request(self, cmd_set: int, cmd_id: int, payload: bytes, timeout: float = 2.5) -> dict:
@@ -104,14 +110,32 @@ class Tile:
         return {"ok": True}
 
     def capture_mode(self) -> int | None:
-        return self.status["capture_mode"] if self.status else None
+        if not self.status:
+            return None
+        if self.model_id() == models.POCKET2:
+            mode = cam.pocket2_capture_mode(self.status["work_mode"], self.shot_params)
+            if mode is not None:
+                self._pocket2_mode = mode
+                return mode
+            return self._pocket2_mode if self._pocket2_mode is not None else cam.MODE_VIDEO
+        return self.status["capture_mode"]
 
     def model_id(self) -> int | None:
         return (self.app.registry.get(self.address) or {}).get("model_id")
 
     def set_mode(self, mode: int) -> dict:
         self.video_grace = time.monotonic() + 4
-        result = self.request(0x02, 0xE1, bytes((mode,)))
+        if self.model_id() == models.POCKET2:
+            steps = cam.pocket2_mode_commands(mode)
+            if not steps:
+                return {"ok": False, "error": "not supported on this camera"}
+            result: dict = {"ok": True}
+            for cmd_id, payload in steps:
+                result = self.request(0x02, cmd_id, payload)
+                if not result["ok"]:
+                    break
+        else:
+            result = self.request(0x02, 0xE1, bytes((mode,)))
         log(f"Multiview {self.name}: mode {cam.mode_name(mode, self.model_id())} -> "
             + ("ok" if result["ok"] else result["error"]))
         return result
@@ -172,12 +196,14 @@ class Tile:
                             with contextlib.suppress(Exception):
                                 await self.link.close()
                         self.link = ble.BleLink()
+                        self.link.on_battery = lambda payload: setattr(self, "battery",
+                                                                       cam.parse_battery_center(payload) or self.battery)
                         self.link.on_stage = self._stage
                         await self.link.connect(self.address, 60)
                         self.app.registry.remember(self.link, touch=False)   # not the camera to open next time
                     self.host = await reach(self.link, self.app.registry, self.address, network, port, self._stage,
                                             self._pause, lambda: not self.closing, self._in_use, note=self._note)
-                    if transport.get("poke", True):
+                    if transport.get("poke", True) and known.get("model_id") != models.POCKET2:
                         await asyncio.to_thread(datalink.poke, self.host)
                 except Exception as error:  # noqa: BLE001 - shown on the tile, retried
                     self.state, self.error = "error", str(error)
@@ -258,13 +284,14 @@ class Tile:
         now = time.monotonic()
         status = self.status if self.status and now - self.last_status < 3 else None
         known = self.app.registry.get(self.address) or {}
+        mode = self.capture_mode() if status else None
         return {
             "address": self.address, "name": self.name, "model": known.get("model"), "state": self.state,
             "stage": self.stage, "note": self.note, "error": self.error, "host": self.host,
             "record": None if not status else {"state": cam.RECORD_STATES[status["record_state"]],
                                                 "elapsed": status["elapsed"]},
-            "mode": None if not status else cam.mode_name(status["capture_mode"], known.get("model_id")),
-            "mode_code": None if not status else status["capture_mode"],
+            "mode": None if mode is None else cam.mode_name(mode, known.get("model_id")),
+            "mode_code": mode,
             "modes": cam.multiview_modes(known.get("model_id")),
             "battery": self.battery["percent"] if self.battery else None,
             "video_age": round(now - self.last_frame, 1) if self.last_frame else None,

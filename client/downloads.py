@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from camlink import media
@@ -56,6 +57,7 @@ class Downloader:
         self.base = base
         self.sub = ""                     # active camera's name
         self.host = CAMERA_HOST           # active camera's address
+        self.fetch_range: Callable[[str, int, int, Callable[[], bool] | None], bytes | None] | None = None
         self.items: dict[int, dict] = {}
         self._lock = threading.Lock()
         self._queue: queue.Queue[int] = queue.Queue()
@@ -137,6 +139,9 @@ class Downloader:
             item["done"], item["state"] = item["size"], "done"
             return
         part = final.with_name(final.name + ".part")
+        if self.fetch_range is not None:
+            self._fetch_via_range(item, part, final)
+            return
         url = media.http_url(item["storage"], item["path"], self.host)
         failures = 0
         started, start_bytes = time.monotonic(), None
@@ -179,6 +184,46 @@ class Downloader:
             failures += 1
             if failures > 8:
                 raise OSError(f"too many interruptions ({error})")
+            time.sleep(min(2 * failures, 10))
+        os.replace(part, final)
+        item["state"], item["error"] = "done", None
+        log(f"Downloaded {item['name']} ({item['done'] / 1e6:.1f} MB) to {final}")
+
+    def _fetch_via_range(self, item: dict, part: Path, final: Path) -> None:
+        """Download in 1 MB slices over a custom range transport (Osmo Pocket 2 TCP 6001)."""
+        assert self.fetch_range is not None
+        chunk_size = 1 << 20
+        failures = 0
+        started, start_bytes = time.monotonic(), None
+        while True:
+            if item["cancel"]:
+                item["state"] = "cancelled"
+                return
+            have = part.stat().st_size if part.exists() else 0
+            item["done"] = have
+            if start_bytes is None:
+                start_bytes = have
+            if item["size"] and have >= item["size"]:
+                break
+            want = min(chunk_size, item["size"] - have) if item["size"] else chunk_size
+            data = self.fetch_range(item["path"], have, want, lambda: item["cancel"])
+            if item["cancel"]:
+                item["state"] = "cancelled"
+                return
+            if data:
+                with open(part, "ab" if have else "wb") as out:
+                    out.write(data)
+                item["done"] = have + len(data)
+                failures = 0
+                elapsed = time.monotonic() - started
+                if elapsed > 0.5:
+                    item["speed"] = int((item["done"] - start_bytes) / elapsed)
+                if (item["size"] and item["done"] >= item["size"]) or len(data) < want:
+                    break
+                continue
+            failures += 1
+            if failures > 8:
+                raise OSError("too many interruptions (camera transfer timed out)")
             time.sleep(min(2 * failures, 10))
         os.replace(part, final)
         item["state"], item["error"] = "done", None

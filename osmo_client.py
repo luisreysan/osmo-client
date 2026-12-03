@@ -201,6 +201,7 @@ async def run(args: argparse.Namespace) -> None:
                         await link.close()
                     link = ble.BleLink()
                     link.on_topic = lambda payload: app.state.update_topic(payload)  # app.state is replaced per camera
+                    link.on_battery = lambda payload: app.state.update_battery_center(payload)
                     link.on_stage = app.set_stage
                     await link.connect(target, args.approve_timeout)
                     seen = app.nearby.get(target)
@@ -232,7 +233,7 @@ async def run(args: argparse.Namespace) -> None:
                         joined = False   # the user moves the computer's Wi-Fi, and moves it back
                         await unless_changed(joined_by_hand(link, str(error)), threading.Event())
                 app.camera_host = app.downloader.host = host
-                if transport.get("poke", True):
+                if transport.get("poke", True) and (known or {}).get("model_id") != models.POCKET2:
                     await asyncio.to_thread(datalink.poke, host)
             except Changed:
                 log("Stopped trying: " + ("the camera's Wi-Fi setting changed" if app.reconnect.is_set()

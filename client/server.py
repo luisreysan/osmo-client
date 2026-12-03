@@ -79,11 +79,14 @@ def exposure_options(app: App) -> dict:
     iso = caps.get("camcap_iso")
     if iso is None:
         iso = cam.MODE_ISO.get(mode, cam.DEFAULT_ISO)
+    capture_modes = caps.get("camcap_base")
+    if capture_modes is None and model == cam.POCKET2:
+        capture_modes = cam.POCKET2_MODES
     return {
         "key": f"{version}:{'' if mode is None else mode}:{model}",
         "mode_names": {m: cam.mode_name(m, model) for m in cam.MODES},
         "source": "camera" if caps else "built-in",
-        "capture_modes": caps.get("camcap_base"),    # None: not published, show every known mode
+        "capture_modes": capture_modes,              # None: not published, show every known mode
         "modes": list(cam.EXPOSURE_MODES),
         "iso": [{"code": c, "value": cam.ISO_VALUES.get(c)} for c in iso],
         "shutter": [{"raw": r, "label": cam.shutter_text(r)} for r in caps.get("camcap_shutter") or cam.SHUTTER_SPEEDS
@@ -92,7 +95,7 @@ def exposure_options(app: App) -> dict:
         "resolutions": {r: cam.RESOLUTIONS.get(r, f"0x{r:02x}") for r in [*cam.RESOLUTIONS, *formats]},
         "formats": [[r, f] for r, f in formats.items()],     # resolution -> frame rates, current mode
         "slowmo": slowmo,
-        "photo_formats": [{"size": s, "ratio": r, "label": cam.photo_label(s, r)} for s, r in photo],
+        "photo_formats": [{"size": s, "ratio": r, "label": cam.photo_label(s, r, model)} for s, r in photo],
         "wb_kelvin": list(range(low, high + 1, 100)),
         # Exposure compensation is a classic command: offered whenever the camera publishes its exposure.
         "ev": [{"thirds": t, "label": cam.ev_label(t)} for t in cam.EV_THIRDS],
@@ -174,8 +177,77 @@ def start_server(app: App, port: int) -> ThreadingHTTPServer:
         def _body(self) -> dict:
             return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
 
+        def _relay_pocket2(self, path: str, filename: str | None = None) -> None:
+            """Stream a Pocket 2 file (.JPG / .MP4 / .LRF) over TCP 6001, with HTTP Range support."""
+            resolved = app.resolve_pocket2_file(path)
+            if resolved is None:
+                self.send_error(404)
+                return
+            handle, data_type, total = resolved
+            ctype = CONTENT_TYPES.get(path.rsplit(".", 1)[-1].upper(), "application/octet-stream")
+            if total is None:
+                data = app.fetch_pocket2_range(handle, data_type, 0, 0xFFFFFFFF)
+                if data is None:
+                    self.send_error(502, "the camera is not responding")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                if filename:
+                    self.send_header("Content-Disposition", f'attachment; filename="{Path(filename).name}"')
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(data)
+                return
+            start, end, partial = 0, total - 1, False
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes="):
+                spec = rng[6:].split(",", 1)[0].strip()
+                lo, _, hi = spec.partition("-")
+                try:
+                    if not lo and hi:
+                        start = max(0, total - int(hi))
+                    else:
+                        start = int(lo)
+                        if hi:
+                            end = min(int(hi), total - 1)
+                except ValueError:
+                    self.send_error(416)
+                    return
+                if start < 0 or start >= total or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.end_headers()
+                    return
+                partial = True
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{Path(filename).name}"')
+            self.end_headers()
+            pos = start
+            while pos <= end:
+                want = min(512 << 10, end - pos + 1)
+                chunk = app.fetch_pocket2_range(handle, data_type, pos, want)
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except OSError:
+                    break
+                pos += len(chunk)
+                if len(chunk) < want:
+                    break
+
         def _relay(self, storage: int, path: str, filename: str | None = None) -> None:
             """Relay a camera file (Range passes through, so the <video> preview can seek)."""
+            if app.pocket_model() == cam.POCKET2:
+                self._relay_pocket2(path, filename)
+                return
             headers = {"Range": self.headers["Range"]} if self.headers.get("Range") else {}
             try:
                 upstream = urllib.request.urlopen(urllib.request.Request(media.http_url(storage, path, app.camera_host),

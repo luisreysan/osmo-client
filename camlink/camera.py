@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import re
 
-from .models import POCKETS
+from .models import POCKET2, POCKETS
 
 # Capture modes: the value of 02/E1, also byte 57 of the 02/80 status push.
 MODES = {0x05: "Photo", 0x01: "Video", 0x28: "Super Night", 0x00: "Slow-mo", 0x02: "Timelapse", 0x0A: "Hyperlapse",
@@ -87,7 +87,7 @@ FRAME_RATES = {1: 24, 2: 25, 3: 30, 4: 48, 5: 50, 6: 60, 7: 120, 8: 240, 0x0A: 1
 # Resolution codes, identified by bitrate and live view frame shape. On the Osmo Nano the 4:3 codes are
 # only accepted with the aspect set to 4:3 first; a 16:9 code switches the picture back by itself. The
 # square and vertical codes are the Osmo Pocket's (OpenPocketCine's notes).
-RESOLUTIONS = {0x10: "4K 16:9", 0x2D: "2.7K 16:9", 0x0A: "1080p 16:9",
+RESOLUTIONS = {0x10: "4K 16:9", 0x2D: "2.7K 16:9", 0x1F: "2.7K 16:9", 0x0A: "1080p 16:9",
                0x67: "4K 4:3", 0x5F: "2.7K 4:3", 0x0C: "1080p 4:3",
                0x7D: "4K 1:1", 0x6B: "3K 1:1", 0x6A: "2160p 1:1", 0x69: "1080p 1:1",
                0x6C: "3K 9:16", 0x43: "2.7K 9:16", 0x42: "1080p 9:16"}
@@ -123,6 +123,18 @@ POCKET3_FORMATS = {
 POCKET3_SLOWMO = [(0x10, 0x0A, 4), (0x10, 7, 4), (0x2D, 7, 4), (0x0A, 7, 4), (0x0A, 8, 8)]
 POCKET3_PHOTO_FORMATS = [(0, 1), (0, 3)]
 POCKET3_COLOR_MODES = [0x00, 0x3C, 0x3D]       # Normal, HLG, D-Log M (Video and Slow-mo)
+# Osmo Pocket 2: publishes no capability topics (00/99) and switches capture modes via 02/6A / 02/6C + 02/10
+# rather than 02/E1. 2.7K uses 0x1F; Slow-mo is 1080p at 120 fps (4x) or 240 fps (8x); no Super Night mode.
+POCKET2_MODES = [0x05, MODE_VIDEO, MODE_SLOWMO, MODE_TIMELAPSE, MODE_HYPERLAPSE]
+POCKET2_FORMATS = {
+    MODE_VIDEO: {"res": [0x10, 0x1F, 0x0A], "fps": [1, 2, 3, 4, 5, 6]},
+    MODE_TIMELAPSE: {"res": [0x10, 0x1F, 0x0A], "fps": [2, 3]},
+    MODE_HYPERLAPSE: {"res": [0x10, 0x1F, 0x0A], "fps": [2, 3]},
+}
+POCKET2_SLOWMO = [(0x0A, 7, 4), (0x0A, 8, 8)]
+POCKET2_PHOTO_FORMATS = [(4, 0), (4, 1), (5, 0), (5, 1)]
+POCKET2_PHOTO_MP = {(4, 0): 16, (4, 1): 16, (5, 0): 64, (5, 1): 64}
+POCKET2_COLOR_MODES = [0x00, 0x34]             # Normal, D-Cinelike (Video and Slow-mo)
 # The Osmo Action 4 publishes no format tables either. Its choices, from its manual, each one checked by a
 # tester's camera reports: 4:3 at 4K and 2.7K only (the Nano's codes, no aspect write), Video up to 120 fps
 # at 4K and 2.7K 16:9 and 240 fps at 1080p, Hyperlapse at 30 fps only, and one photo size (about 10 MP) in
@@ -146,8 +158,9 @@ WB_KELVIN = range(2000, 10001, 100)
 EV_ZERO = 0x10
 EV_THIRDS = range(-9, 10)
 # Colour profile: 02/42 [code]. The codes differ between models; these are the ones seen so far.
-COLOR_MODES = {0x00: "Normal", 0x3F: "Normal 10-bit", 0x3D: "D-Log M", 0x3C: "HLG", 0x17: "D-Log", 0x41: "D-Log2"}
-LOG_COLOR_MODES = {0x3D, 0x17, 0x41}
+COLOR_MODES = {0x00: "Normal", 0x3F: "Normal 10-bit", 0x3D: "D-Log M", 0x3C: "HLG", 0x34: "D-Cinelike",
+               0x17: "D-Log", 0x41: "D-Log2"}
+LOG_COLOR_MODES = {0x3D, 0x34, 0x17, 0x41}
 SHARPNESS_SET, DENOISE_SET = 0x38, 0x44
 # 02/8E parameters (one byte each).
 PARAM_EIS, PARAM_FOV = 0x0008, 0x0009
@@ -167,6 +180,12 @@ GIMBAL_MODES = {
     "fpv": [(0x4C, bytes.fromhex("0108"))],
     "direction_lock": [(0x4C, bytes.fromhex("0008"))],
 }
+POCKET2_GIMBAL_MODES = {
+    "follow": [(0x4C, bytes.fromhex("0200")), (0x50, bytes.fromhex("00040100"))],
+    "tilt_lock": [(0x4C, bytes.fromhex("0200")), (0x50, bytes.fromhex("00040101"))],
+    "fpv": [(0x4C, bytes.fromhex("0100"))],
+    "direction_lock": [(0x4C, bytes.fromhex("0000"))],
+}
 GIMBAL_MODE_NAMES = {0: "direction_lock", 1: "fpv", 2: "follow"}   # attitude byte 6 >> 6
 GIMBAL_SPEEDS = {"fast": 0, "normal": 1, "slow": 2}
 STICK_CENTER, STICK_RANGE = 1024, 550    # the camera ignores values beyond ± 550
@@ -177,11 +196,14 @@ FLIPPED_YAW = 165.0                      # past this pan angle the camera faces 
 # user, after "turn 180°") and its Selfie Flip setting (02/8E parameter 0x0038, set on the camera only).
 PARAM_SELFIE_FLIP = 0x0038
 ZOOM_UNIT = 217
-ZOOM_STOPS = {0x0020: [1, 2, 4], 0x0021: [1, 2, 4], 0x0022: [1, 3, 6, 12]}
-POCKET3_ZOOM_MAX = {0x0A: 4, 0x0C: 4, 0x42: 4, 0x69: 4, 0x2D: 3, 0x43: 3, 0x5F: 3, 0x6A: 3,
+ZOOM_STOPS = {0x0020: [1, 2, 4], 0x0021: [1, 2, 4], 0x0022: [1, 3, 6, 12], 0x0087: [1, 2, 4]}
+POCKET3_ZOOM_MAX = {0x0A: 4, 0x0C: 4, 0x42: 4, 0x69: 4, 0x1F: 3, 0x2D: 3, 0x43: 3, 0x5F: 3, 0x6A: 3,
                     0x10: 2, 0x67: 2, 0x7D: 2, 0x6B: 2, 0x6C: 2}
 ZOOM_RATE = 0x4A
 ZOOM_STOP = bytes.fromhex("ff000000")
+POCKET2_ZOOM_CMD = 0x34
+POCKET2_ZOOM_STOP = bytes.fromhex("0800000000")
+POCKET2_ZOOM_RESET = bytes.fromhex("0900000000")
 
 # Media mode (gallery): the live view stops and files can be listed and downloaded.
 ENTER_MEDIA = bytes.fromhex("01010001")
@@ -246,8 +268,8 @@ def gimbal_stick(tilt: float, pan: float) -> bytes:
 
 
 def parse_attitude(p: bytes) -> dict | None:
-    """04/05 gimbal attitude push (50 bytes): pan and tilt in degrees, and the gimbal mode."""
-    if len(p) != 50:
+    """04/05 gimbal attitude push (50 bytes on Pocket 3, 45 bytes on Pocket 2): pan, tilt, and mode."""
+    if len(p) not in (45, 50):
         return None
     i16 = lambda at: int.from_bytes(p[at:at + 2], "little", signed=True)  # noqa: E731
     return {"pan": i16(4) / 10, "tilt": -i16(20) / 10, "mode": GIMBAL_MODE_NAMES.get(p[6] >> 6)}
@@ -259,6 +281,11 @@ def zoom_payload(factor: float) -> bytes:
 
 def zoom_move_payload(zoom_in: bool) -> bytes:
     return bytes((0x01, ZOOM_RATE, 1 if zoom_in else 0, 0))
+
+
+def pocket2_zoom_move_payload(zoom_in: bool, speed: int = 6) -> bytes:
+    """02/34 continuous zoom on Osmo Pocket 2 (speed 1..9, dir 1 = in, 0 = out)."""
+    return bytes((0x08, 0, 0, max(1, min(9, speed)), 1 if zoom_in else 0))
 
 
 def zoom_from_lens_state(data: bytes) -> float | None:
@@ -275,7 +302,7 @@ def zoom_stops(model_id: int | None, resolution: int | None, capture_mode: int |
         return []
     if capture_mode in (MODE_SLOWMO, MODE_TIMELAPSE, MODE_SUPER_NIGHT):
         return [1, 3] if model_id == 0x0022 else [1]
-    if model_id == 0x0020 and resolution in POCKET3_ZOOM_MAX:
+    if model_id in (POCKET3, POCKET2) and resolution in POCKET3_ZOOM_MAX:
         top = POCKET3_ZOOM_MAX[resolution]
         return [s for s in stops if s < top] + [top]
     return stops
@@ -293,7 +320,9 @@ def shutter_text(raw: int) -> str | None:
     return f'{number}"' if whole else None
 
 
-def photo_label(size: int, ratio: int) -> str:
+def photo_label(size: int, ratio: int, model_id: int | None = None) -> str:
+    if model_id == POCKET2 and (size, ratio) in POCKET2_PHOTO_MP:
+        return f"{PHOTO_RATIOS.get(ratio, f'ratio {ratio}')} · {POCKET2_PHOTO_MP[size, ratio]} MP"
     label = f"{PHOTO_SIZE_CODES.get(size, f'size {size}')} {PHOTO_RATIOS.get(ratio, f'ratio {ratio}')}".strip()
     return label + (f" · {PHOTO_MP[size, ratio]} MP" if (size, ratio) in PHOTO_MP else "")
 
@@ -305,11 +334,14 @@ def slowmo_label(res: int, fps: int) -> str:
 
 
 def builtin_tables(model_id: int | None) -> dict:
-    """What to offer when the camera publishes no table of its own: the Osmo Pocket 3's or the Osmo
-    Action 4's, else the Osmo Nano's."""
+    """What to offer when the camera publishes no table of its own: the Osmo Pocket 3's, Pocket 2's, or the
+    Osmo Action 4's, else the Osmo Nano's."""
     if model_id == POCKET3:
         return {"formats": POCKET3_FORMATS, "slowmo": POCKET3_SLOWMO, "photo": POCKET3_PHOTO_FORMATS,
                 "colors": POCKET3_COLOR_MODES}
+    if model_id == POCKET2:
+        return {"formats": POCKET2_FORMATS, "slowmo": POCKET2_SLOWMO, "photo": POCKET2_PHOTO_FORMATS,
+                "colors": POCKET2_COLOR_MODES}
     if model_id == ACTION4:
         return {"formats": ACTION4_FORMATS, "slowmo": SLOWMO_FORMATS, "photo": ACTION4_PHOTO_FORMATS,
                 "colors": []}
@@ -327,7 +359,7 @@ def video_format_payload(model_id: int | None, mode: int | None, res: int, fps: 
     """02/18 payload. Slow-mo adds its speed factor: in the last byte on the Osmo Nano, in byte 3 on the
     Osmo Pockets (seen on the Pocket 3 and the Pocket 4P)."""
     if mode != MODE_SLOWMO:
-        return bytes((res, fps, 0, 0, 0))
+        return bytes((res, fps, 1 if model_id == POCKET2 else 0, 0, 0))
     factor = slowmo_factor(model_id, res, fps)
     return bytes((res, fps, 0, factor, 0)) if model_id in POCKETS else bytes((res, fps, 0, 0, factor))
 
@@ -347,8 +379,9 @@ def mode_name(mode: int, model_id: int | None = None) -> str:
 def multiview_modes(model_id: int | None) -> list[dict]:
     """The capture modes Multiview offers for a camera (its own Photo code)."""
     photo = 0x17 if model_id in POCKET4S else 0x05
-    return [{"code": m, "name": mode_name(m, model_id)}
-            for m in (MODE_VIDEO, MODE_SLOWMO, MODE_TIMELAPSE, MODE_HYPERLAPSE, MODE_SUPER_NIGHT, photo)]
+    modes = (MODE_VIDEO, MODE_SLOWMO, MODE_TIMELAPSE, MODE_HYPERLAPSE, photo) if model_id == POCKET2 else (
+        MODE_VIDEO, MODE_SLOWMO, MODE_TIMELAPSE, MODE_HYPERLAPSE, MODE_SUPER_NIGHT, photo)
+    return [{"code": m, "name": mode_name(m, model_id)} for m in modes]
 
 
 def match_rate(value: float, table: list[tuple[float, str]]) -> str | None:
@@ -371,9 +404,10 @@ def parse_status(p: bytes) -> dict | None:
         "record_state": (p[0] >> 6) & 3,  # index into RECORD_STATES
         "photo_busy": bool(p[0] & 0x38),  # set while a photo is being taken
         "storing": bool(p[2] & 0x08),     # writing a file
-        # Byte 4: 0 photo/timelapse, 1 video, 2 playback on the camera. The app's media mode (02/0C)
-        # sets bit 0x40 of byte 3 instead.
-        "playback": p[4] == 2 or bool(p[3] & 0x40),
+        # Byte 4: 0 photo/timelapse, 1 video, 2 playback on the camera (7 playback on Osmo Pocket 2).
+        # The app's media mode (02/0C) sets bit 0x40 of byte 3 instead.
+        "work_mode": p[4],
+        "playback": p[4] in (2, 7) or bool(p[3] & 0x40),
         "media_mode": bool(p[3] & 0x40),
         "total_mb": u32(5),
         "free_mb": u32(9),
@@ -395,6 +429,79 @@ def parse_battery(p: bytes) -> dict | None:
         "current": int.from_bytes(p[5:9], "little", signed=True),   # mA, negative = discharging
         "temp": int.from_bytes(p[17:19], "little") / 10,            # °C
     }
+
+
+def parse_battery_center(p: bytes) -> dict | None:
+    """05/06 Center Battery Common push (Osmo Pocket 2 via gimbal 0x04)."""
+    if len(p) < 33:
+        return None
+    return {
+        "percent": p[0],
+        "voltage": int.from_bytes(p[1:3], "little"),                # mV
+        "current": int.from_bytes(p[5:7], "little", signed=True),   # mA, positive = charging
+        "temp": float(p[32]),                                       # °C
+    }
+
+
+def parse_shot_params(p: bytes) -> dict | None:
+    """02/81 camera shot params push (103 bytes on Osmo Pocket 2): live exposure (also in Auto),
+    photo/video submodes (02/80 byte 57 is always 0 on Pocket 2), and timelapse interval/duration."""
+    if len(p) < 74:
+        return None
+    thirds = lambda value: value - EV_ZERO if 0 < value < 2 * EV_ZERO else None  # noqa: E731
+    shutter_raw = int.from_bytes(p[40:42], "little") | (p[42] << 16)
+    out: dict = {
+        "iso": int.from_bytes(p[43:45], "little") or None,
+        "shutter": shutter_text(shutter_raw) if shutter_raw else None,
+        "ev": thirds(p[6]),
+        "meter": thirds(p[47]),
+        "resolution_code": p[13],
+        "fps_code": p[14],
+        "color": p[31],            # 0x00 Normal, 0x34 D-Cinelike
+        "photo_type": p[57],       # 0x01 single, 0x06 timelapse/interval, 0x07 panorama
+        "video_mode": p[73],       # 0x00 video, 0x02 slow-mo, 0x04/05 timelapse, 0x0B hyperlapse, 0x0C HDR
+    }
+    if len(p) >= 81:
+        out["lapse"] = {
+            "save": 0,
+            "interval": int.from_bytes(p[75:77], "little"),
+            "min_interval": 0,
+            "duration": int.from_bytes(p[77:81], "little"),
+            "ratio": 0,
+        }
+    if len(p) >= 91:
+        zoom_raw = int.from_bytes(p[89:91], "little")
+        out["zoom"] = round(zoom_raw / 100, 1) if 100 <= zoom_raw <= 1600 else None
+    return out
+
+
+def pocket2_capture_mode(work_mode: int, shot: dict | None) -> int | None:
+    """Map Osmo Pocket 2's 02/80 byte 4 (work mode) + 02/81 submodes to standard capture mode codes."""
+    if work_mode == 0:
+        return MODE_TIMELAPSE if shot and shot.get("photo_type") == 0x06 else 0x05
+    if work_mode == 1:
+        vrec = shot.get("video_mode", 0) if shot else 0
+        if vrec == 0x02:
+            return MODE_SLOWMO
+        if vrec == 0x0B:
+            return MODE_HYPERLAPSE
+        return MODE_VIDEO
+    return None
+
+
+def pocket2_mode_commands(mode: int) -> list[tuple[int, bytes]] | None:
+    """Command sequence (02/cmd_id, payload) switching capture mode on Osmo Pocket 2 (which refuses 02/E1)."""
+    if mode in PHOTO_MODES:
+        return [(0x6A, bytes.fromhex("016f01000000")), (0x10, b"\x00")]
+    if mode == MODE_VIDEO:
+        return [(0x6C, bytes(16)), (0x10, b"\x01")]
+    if mode == MODE_SLOWMO:
+        return [(0x6C, b"\x02" + bytes(15)), (0x10, b"\x01")]
+    if mode == MODE_TIMELAPSE:
+        return [(0x6C, b"\x04" + bytes(15)), (0x6A, bytes.fromhex("066f02000000")), (0x10, b"\x00")]
+    if mode == MODE_HYPERLAPSE:
+        return [(0x6C, bytes.fromhex("0b0000ff") + bytes(12)), (0x10, b"\x01")]
+    return None
 
 
 def parse_topic(p: bytes) -> tuple[str, bytes] | None:
@@ -548,7 +655,7 @@ def parse_capability(name: str, data: bytes):
 
 
 def parse_settings(mode: bytes, iso: bytes, shutter: bytes, video: bytes, photo: bytes = b"",
-                   wb: bytes = b"") -> dict | None:
+                   wb: bytes = b"", model_id: int | None = None) -> dict | None:
     """Replies to 02/1F, 02/2B, 02/29, 02/19, 02/13 and 02/2D (each one starts with its result code).
     In Auto the camera reports ISO 0 and refuses the shutter read."""
     if len(mode) < 2 or mode[0] or len(iso) < 2 or iso[0]:
@@ -573,7 +680,7 @@ def parse_settings(mode: bytes, iso: bytes, shutter: bytes, video: bytes, photo:
         "speed": video[5] if ok_video and len(video) > 5 else None,
         "photo_size_code": photo[1] if ok_photo else None,
         "photo_ratio_code": photo[2] if ok_photo else None,
-        "photo": photo_label(photo[1], photo[2]) if ok_photo else None,
+        "photo": photo_label(photo[1], photo[2], model_id) if ok_photo else None,
         "wb": wb_mode,
         "wb_kelvin": wb[2] * 100 if ok_wb else None,
     }

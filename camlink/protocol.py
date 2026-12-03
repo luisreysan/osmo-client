@@ -19,10 +19,12 @@ ADDR_ENCODER_2 = 0x48    # video encoder, Action series: live view trigger and h
 ADDR_TOPICS = 0x28       # named status topics: takes the subscriptions (0x00/0x99) and sends the pushes
 ADDR_SESSION = 0xF0      # BLE session wake / keepalive
 ADDR_WAKE = 0x1C         # wakes the camera after pairing (BLE)
+ADDR_POCKET2_WIFI = 0x1B  # Osmo Pocket 2 Do-It-All Handle Wi-Fi module (07/07 keepalive)
 
 # Camera side of the Wi-Fi link (the same for every camera: each one runs its own access point).
 CAMERA_HOST = "192.168.2.1"
 CAMERA_SUBNET = "192.168.2."
+POCKET2_TCP_PORT = 6001          # TCP: Osmo Pocket 2 media transfer channel (07/45 auth + 00/27 chunks)
 POKE_PORT = 7001                 # TCP: one pairing frame here before the datalink starts
 DATALINK_PORT = 9004             # UDP datalink of the Osmo cameras
 ALT_DATALINK_PORT = 10004        # UDP datalink of some rebadged models (no TCP poke)

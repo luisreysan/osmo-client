@@ -853,7 +853,9 @@ with older-generation session, mode, zoom and media details:
   00×5]`). Audio uses `02/8E` pid `0x0020` (`01` Mono, `02` Stereo), 10-byte `02/A0` GET replies (`00` + 9
   bytes), and 27-byte `02/9F` SETs (those 9 bytes zero-padded; Wind bit 0 of byte 2, Volume Amplification Auto
   bit 3 of byte 2 + byte 3 `01` Low / `05` Medium / `09` High, Audio Zoom bit 6 of byte 0, Direction
-  All/Front/Front&Back in byte 2 `1x`/`3x`/`Bx`); `02/8E` `0x0038` (Selfie Flip) answers `E3`.
+  All/Front/Front&Back in byte 2 `1x`/`3x`/`Bx`); `02/8E` `0x001E` pushes `[01 01 1e 00 01 <00|01>]` (and
+  answers GET) when the magnetic Wide-Angle Lens is installed (`01`) or removed (`00`); `02/8E` `0x0038`
+  (Selfie Flip) answers `E3`.
 - **Gimbal, ActiveTrack and zoom**: `04/05` attitude is 45 bytes with the same pan/tilt/mode offsets and
   `@24..@39` `(x, w, y, z)` unit quaternion as the Pocket 3, and `04/27` pushes the same 5-byte facing flag
   (`@2 & 0x40`). Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV), and `[00 00]`

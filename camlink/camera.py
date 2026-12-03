@@ -261,8 +261,11 @@ def eis_label(code: int) -> str:
     return EIS_LABELS.get(code, f"Mode {code}")
 
 
-def gimbal_stick(tilt: float, pan: float) -> bytes:
-    """04/01 payload for stick deflections in -1..1 (tilt up and pan right positive)."""
+def gimbal_stick(tilt: float, pan: float, model_id: int | None = None) -> bytes:
+    """04/01 payload for stick deflections in -1..1 (tilt up and pan right positive).
+    On the Osmo Pocket 2, 04/01's tilt axis is inverted relative to the Pocket 3 / 4 / 4P."""
+    if model_id == POCKET2:
+        tilt = -tilt
     axis = lambda v: STICK_CENTER + round(max(-1.0, min(1.0, v)) * STICK_RANGE)  # noqa: E731
     return axis(tilt).to_bytes(2, "little") + bytes(2) + axis(pan).to_bytes(2, "little") + bytes.fromhex("00802200")
 

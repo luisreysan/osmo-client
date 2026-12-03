@@ -860,8 +860,10 @@ with older-generation session, mode, zoom and media details:
   `@24..@39` `(x, w, y, z)` unit quaternion as the Pocket 3, and `04/27` pushes the same 5-byte facing flag
   (`@2 & 0x40`). Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV), and `[00 00]`
   (direction lock); when already in that base mode `04/4C` replies `0x06`, after which `04/50 [00 04 01 00|01]`
-  still switches between follow and tilt locked. Mimo's virtual joystick uses 8-byte `04/0C` (`<pitch_vel i16>
-  <roll_vel i16><yaw_vel i16> 81 00`, ±300). ActiveTrack starts with 21-byte `02/A6` (`01 01 00 02 <id>` +
+  still switches between follow and tilt locked. Pocket 2 accepts Pocket 3's `04/01` stick packet with its
+  tilt axis inverted (`< 1024` tilts up, `> 1024` tilts down; pan matches Pocket 3), while Mimo's native
+  virtual joystick uses 8-byte `04/0C` (`<yaw_vel i16><roll_vel i16><pitch_vel i16> 81 00`, ±300; positive
+  pitch tilts up, positive yaw increases pan). ActiveTrack starts with 21-byte `02/A6` (`01 01 00 02 <id>` +
   `<cx, cy, w, h: 4×f32>`), stops with 21 zero bytes, polls status via `02/A5 [00]`, and pushes the live box
   in 23-byte `02/89` (`01 00 00 00 00 a0 41` + `4×f32`). Zoom uses `02/34` → `0x01`: `08 00 00 <speed 1..9>
   <01 in, 00 out>` at ~20 Hz while moving, `08 00 00 00 00` to stop, and `09 00 00 00 00` to query current zoom

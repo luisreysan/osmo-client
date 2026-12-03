@@ -399,7 +399,7 @@ class App:
                     attitude = self.state.gimbal()
                     if attitude and abs(attitude["pan"]) > cam.FLIPPED_YAW:
                         pan = -pan           # turned 180°: left and right swap
-                    link.send(0x04, 0x01, cam.gimbal_stick(tilt, pan), ADDR_GIMBAL, 0x00)
+                    link.send(0x04, 0x01, cam.gimbal_stick(tilt, pan, self.pocket_model()), ADDR_GIMBAL, 0x00)
                     self._stick_on = True
                 elif self._stick_on:
                     self._stick_on = False

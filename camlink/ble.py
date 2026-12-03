@@ -124,6 +124,7 @@ class BleLink:
         self.password: str | None = None
         self.disconnected = asyncio.Event()
         self.on_topic: Callable[[bytes], None] | None = None   # 0x00/0x99 status topic pushes
+        self.on_battery: Callable[[bytes], None] | None = None  # 0x05/0x06 battery pushes (Osmo Pocket 2)
         self.on_stage: Callable[[str], None] | None = None     # searching, connecting, approve, credentials
         self._readers: dict[str, FrameReader] = {}
         self._paired = asyncio.Event()
@@ -169,6 +170,9 @@ class BleLink:
         if m.command == (0x00, 0x99):
             if self.on_topic:
                 self.on_topic(m.payload)
+        elif m.command == (0x05, 0x06):
+            if self.on_battery:
+                self.on_battery(m.payload)
         elif m.command == (0x07, 0x45) and len(m.payload) >= 2:
             self._pairing_status(m.payload[1])
         elif m.command == (0x07, 0x46):
@@ -262,8 +266,9 @@ class BleLink:
             except Exception as error:  # noqa: BLE001 - not every model notifies on both
                 log(f"Notifications unavailable on {char[4:8]}: {error}")
         await self.client.write_gatt_char(CHAR_CONTROL, b"\x01\x00", response=True)
+        await asyncio.sleep(0.3)
         await self._send(SESSION_WAKE)
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.25)
         await self._send(pairing_message())
         log("Pairing request sent")
         await self._wait_for_pairing(approve_timeout)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from collections.abc import Callable
 import concurrent.futures
+import contextlib
 import io
 import threading
 import time
@@ -92,12 +94,17 @@ class App:
         self._stick_on = False
         self._zoom_seen = 0.0
         self._zoom_moving = False
+        self._zoom_dir: str | None = None
+        self._zoom_target: tuple[float, bool, float, float | None, float] | None = None  # (target, in, start, last_z, last_t)
         # Media library. Listing runs in the camera's media mode (no live view meanwhile).
         self.media = {"state": "idle", "error": None, "updated": None, "stores": {}, "files": []}
         self._media_lock = threading.Lock()
         self._media_chunks: dict[int, dict[tuple[int, int], dict]] = {}   # counter -> {(type, seq): chunk}
+        self._media_last: dict[int, int] = {}                             # counter -> last seq seen
         self._media_cond = threading.Condition()
         self._media_counter = 1
+        self._p2_transfer_lock = threading.Lock()                         # Pocket 2 TCP 6001: one transfer at a time
+        self._p2_prev_work_mode = 1                                       # restored when leaving 02/10 [07]
         self._thumbs: collections.OrderedDict[str, bytes] = collections.OrderedDict()
         self.cache = MediaCache(data_dir() / "media")    # last listing and thumbnails, per camera
         self.allow_delete = True               # deleting files on the camera is offered (--no-delete: not)
@@ -155,12 +162,20 @@ class App:
             chunk = media.parse_chunk(bytes(m.payload))
             if chunk is not None:
                 with self._media_cond:
-                    self._media_chunks.setdefault(chunk["counter"], {})[(chunk["type"], chunk["seq"])] = chunk
-                    self._media_cond.notify_all()
+                    bucket = self._media_chunks.get(chunk["counter"])
+                    if bucket is not None:
+                        bucket[(chunk["type"], chunk["seq"])] = chunk
+                        if chunk["last"]:
+                            self._media_last[chunk["counter"]] = chunk["seq"]
+                        self._media_cond.notify_all()
         elif m.command == (0x02, 0x80):
             self.state.update_status(m.payload)
+        elif m.command == (0x02, 0x81):
+            self.state.update_shot_params(m.payload)
         elif m.command == (0x0D, 0x02):
             self.state.update_battery(m.payload)
+        elif m.command == (0x05, 0x06):
+            self.state.update_battery_center(m.payload)
         elif m.command == (0x02, 0xDC):
             self.state.update_stores(m.payload)
         elif m.command == (0x04, 0x05):
@@ -210,7 +225,8 @@ class App:
         command in flight), so the page doesn't flicker."""
         answers = [self.request(0x02, cmd_id, timeout=1.5, quiet=True)
                    for cmd_id in (0x1F, 0x2B, 0x29, 0x19, 0x13, 0x2D)]
-        settings = cam.parse_settings(*(bytes.fromhex(a.get("reply", "")) for a in answers))
+        settings = cam.parse_settings(*(bytes.fromhex(a.get("reply", "")) for a in answers),
+                                      model_id=self.pocket_model())
         if settings is None:
             return
         # Field of view and stabilisation (02/8E parameters), when the current capture mode offers them.
@@ -242,7 +258,17 @@ class App:
 
     def set_capture_mode(self, mode: int) -> dict:
         self.video_grace = max(self.video_grace, time.monotonic() + 4)   # a mode change pauses the video
-        result = self.request(0x02, 0xE1, bytes((mode,)))
+        if self.pocket_model() == cam.POCKET2:
+            steps = cam.pocket2_mode_commands(mode)
+            if not steps:
+                return {"ok": False, "error": "not supported on this camera"}
+            result: dict = {"ok": True}
+            for cmd_id, payload in steps:
+                result = self.request(0x02, cmd_id, payload)
+                if not result.get("ok"):
+                    break
+        else:
+            result = self.request(0x02, 0xE1, bytes((mode,)))
         self.settings_due.set()           # each capture mode keeps its own exposure
         return result
 
@@ -301,11 +327,16 @@ class App:
         if action in ("recenter", "flip"):
             payload = cam.GIMBAL_RECENTER if action == "recenter" else cam.GIMBAL_FLIP
             return self.request(0x04, 0x4C, payload, receiver=ADDR_GIMBAL)
-        if action == "mode" and value in cam.GIMBAL_MODES:
+        modes = cam.POCKET2_GIMBAL_MODES if self.pocket_model() == cam.POCKET2 else cam.GIMBAL_MODES
+        if action == "mode" and value in modes:
             result: dict = {"ok": True}
-            for cmd_id, payload in cam.GIMBAL_MODES[value]:
+            for cmd_id, payload in modes[value]:
                 result = self.request(0x04, cmd_id, payload, receiver=ADDR_GIMBAL)
                 if not result.get("ok"):
+                    # Pocket 2 answers 0x06 on 04/4C when already in that base mode (e.g. follow <-> tilt_lock).
+                    if self.pocket_model() == cam.POCKET2 and cmd_id == 0x4C and result.get("code") == 0x06:
+                        result = {"ok": True}
+                        continue
                     break
             return result
         if action == "speed" and value in cam.GIMBAL_SPEEDS:
@@ -319,10 +350,34 @@ class App:
         self._stick_seen = time.monotonic()
 
     def zoom_to(self, factor: float) -> dict:
+        if self.pocket_model() == cam.POCKET2:
+            self._zoom_moving = False
+            self._zoom_dir = None
+            cur = self.state.zoom()
+            if cur is not None and abs(cur - factor) < 0.05:
+                self._zoom_target = None
+                return {"ok": True}
+            going_in = cur is None or factor > cur
+            now = time.monotonic()
+            self._zoom_target = (factor, going_in, now, cur, now)
+            speed = 9 if cur is None or abs(cur - factor) > 0.4 else 4
+            return self.request(0x02, cam.POCKET2_ZOOM_CMD, cam.pocket2_zoom_move_payload(going_in, speed))
         return self.request(0x02, 0xB8, cam.zoom_payload(factor))
 
     def zoom_move(self, direction: str | None) -> dict:
         """'in' / 'out' while a zoom button is held (repeated by the page), None to stop."""
+        self._zoom_target = None
+        if self.pocket_model() == cam.POCKET2:
+            if direction is None:
+                self._zoom_moving = False
+                self._zoom_dir = None
+                return self.request(0x02, cam.POCKET2_ZOOM_CMD, cam.POCKET2_ZOOM_STOP)
+            self._zoom_seen = time.monotonic()
+            self._zoom_dir = direction
+            if self._zoom_moving:
+                return {"ok": True}
+            self._zoom_moving = True
+            return self.request(0x02, cam.POCKET2_ZOOM_CMD, cam.pocket2_zoom_move_payload(direction == "in"))
         if direction is None:
             self._zoom_moving = False
             return self.request(0x02, 0xB8, cam.ZOOM_STOP)
@@ -334,24 +389,53 @@ class App:
 
     def pocket_loop(self, stop: threading.Event) -> None:
         """Stream the held stick every 50 ms (one centred packet on release, then nothing: a stream of
-        centred packets pauses the video), and stop a held zoom when the page stops renewing it."""
+        centred packets pauses the video), and drive / stop held zoom on Osmo Pocket cameras."""
         while not stop.wait(0.05):
             link, now = self.datalink, time.monotonic()
             try:
                 tilt, pan = self._stick
                 held = (tilt or pan) and now - self._stick_seen < 0.5
                 if held and link is not None:
-                    attitude = self.state.gimbal()
-                    if attitude and abs(attitude["pan"]) > cam.FLIPPED_YAW:
-                        pan = -pan           # turned 180°: left and right swap
-                    link.send(0x04, 0x01, cam.gimbal_stick(tilt, pan), ADDR_GIMBAL, 0x00)
+                    if self.pocket_model() != cam.POCKET2:
+                        facing = self.state.facing_now()
+                        if facing == "you":
+                            pan = -pan       # turned 180° (04/27 latch): left and right swap without a 165° wall
+                        elif facing is None:
+                            attitude = self.state.gimbal()
+                            if attitude and abs(attitude["pan"]) > cam.FLIPPED_YAW:
+                                pan = -pan   # fallback when 04/27 is not reported
+                    link.send(0x04, 0x01, cam.gimbal_stick(tilt, pan, self.pocket_model()), ADDR_GIMBAL, 0x00)
                     self._stick_on = True
                 elif self._stick_on:
                     self._stick_on = False
                     self._stick = (0.0, 0.0)
                     if link is not None:
                         link.send(0x04, 0x01, cam.gimbal_stick(0, 0), ADDR_GIMBAL, 0x00)
-                if self._zoom_moving and now - self._zoom_seen > 0.8:
+                if self.pocket_model() == cam.POCKET2:
+                    if self._zoom_moving and self._zoom_dir:
+                        if now - self._zoom_seen > 0.8:
+                            self.zoom_move(None)
+                        elif link is not None:
+                            link.send(0x02, cam.POCKET2_ZOOM_CMD,
+                                      cam.pocket2_zoom_move_payload(self._zoom_dir == "in"), flags=0x00)
+                    elif self._zoom_target is not None:
+                        target, going_in, started, last_z, last_t = self._zoom_target
+                        cur = self.state.zoom()
+                        if cur != last_z:
+                            last_z, last_t = cur, now
+                            self._zoom_target = (target, going_in, started, last_z, last_t)
+                        done = (cur is None or abs(cur - target) <= 0.06
+                                or (going_in and cur >= target) or (not going_in and cur <= target)
+                                or now - started > 4.0 or now - last_t > 0.45)
+                        if done:
+                            self._zoom_target = None
+                            if link is not None:
+                                link.send(0x02, cam.POCKET2_ZOOM_CMD, cam.POCKET2_ZOOM_STOP, flags=0x00)
+                        elif link is not None:
+                            speed = 9 if abs(cur - target) > 0.4 else 4
+                            link.send(0x02, cam.POCKET2_ZOOM_CMD,
+                                      cam.pocket2_zoom_move_payload(going_in, speed), flags=0x00)
+                elif self._zoom_moving and now - self._zoom_seen > 0.8:
                     self.zoom_move(None)
             except OSError:
                 pass
@@ -394,36 +478,142 @@ class App:
         return self.set_setting(0x2C, bytes((mode, kelvin // 100, 0, 0, 0)))
 
     # ---- media library -------------------------------------------------------------------------
+    def _media_mode(self, on: bool, quiet: bool = False) -> dict:
+        """Enter or leave the camera's media mode: 02/10 [07] on Pocket 2, 02/0C elsewhere."""
+        if self.pocket_model() == cam.POCKET2:
+            if on:
+                wm = self.state.work_mode()
+                if wm in (0, 1):
+                    self._p2_prev_work_mode = wm
+                return self.request(0x02, 0x10, b"\x07", quiet=quiet)
+            return self.request(0x02, 0x10, bytes((self._p2_prev_work_mode,)), quiet=quiet)
+        return self.request(0x02, 0x0C, cam.ENTER_MEDIA if on else cam.LEAVE_MEDIA, quiet=quiet)
+
     def _list_page(self, cursor: int) -> tuple[list[dict] | None, str | None]:
         """One 00/26 query; the answer streams back as 00/27 chunks ending with an end chunk. Returns
         (files, None), or (None, reason) when that storage doesn't answer."""
-        self._media_counter = self._media_counter % 0xFFF0 + 1
-        counter = self._media_counter
-        with self._media_cond:
-            self._media_chunks[counter] = {}
-        answer = self.request(0x00, 0x26, media.list_payload(counter, cursor), timeout=3.0)
-        if answer.get("code") in (0xD8, 0xD6):
-            return None, "not available"
-        # Without an accepted reply the list may still come (a lost reply): wait for it a little.
-        deadline = time.monotonic() + (10 if answer.get("ok") else 2)
-        end_at = None                          # when the end chunk came (it can come before the data)
-        complete = False
-        with self._media_cond:
-            while time.monotonic() < deadline:
-                chunks = self._media_chunks.get(counter, {})
-                if end_at is None and any(kind == media.CHUNK_END for kind, _ in chunks):
-                    end_at = time.monotonic()
-                complete = media.page_complete(chunks, end_at is not None and time.monotonic() - end_at > 1.0)
-                if complete:
-                    break
-                self._media_cond.wait(0.1)
-            page = self._media_chunks.pop(counter, {})
+        p2 = self.pocket_model() == cam.POCKET2
+        with self._p2_transfer_lock if p2 else contextlib.nullcontext():
+            with self._media_cond:
+                self._media_counter = self._media_counter % 0xFFF0 + 1
+                counter = self._media_counter
+                self._media_chunks[counter] = {}
+                self._media_last.pop(counter, None)
+            answer = self.request(0x00, 0x26, media.list_payload(counter, cursor), timeout=3.0)
+            if answer.get("code") in (0xD8, 0xD6):
+                with self._media_cond:
+                    self._media_chunks.pop(counter, None)
+                    self._media_last.pop(counter, None)
+                return None, "not available"
+            # Without an accepted reply the list may still come (a lost reply): wait for it a little.
+            deadline = time.monotonic() + (10 if answer.get("ok") else 2)
+            end_at = None                          # when the end chunk came (it can come before the data)
+            complete = False
+            with self._media_cond:
+                while time.monotonic() < deadline:
+                    chunks = self._media_chunks.get(counter, {})
+                    if end_at is None and any(kind == media.CHUNK_END for kind, _ in chunks):
+                        end_at = time.monotonic()
+                    complete = media.page_complete(chunks, end_at is not None and time.monotonic() - end_at > 1.0)
+                    if complete:
+                        break
+                    self._media_cond.wait(0.1)
+                page = self._media_chunks.pop(counter, {})
+                self._media_last.pop(counter, None)
+            if p2 and complete and self.datalink is not None:
+                with contextlib.suppress(OSError):
+                    self.datalink.send(0x00, 0x26, media.pocket2_ack_payload(counter, 0x04))
         if not page and not answer.get("ok"):
             return None, answer.get("error", "no reply")
         if not complete:
             return None, "the camera did not finish sending the list"
         data = b"".join(page[k]["data"] for k in sorted(k for k in page if k[0] == media.CHUNK_DATA))
         return media.parse_manifest(data) if data else [], None
+
+    def resolve_pocket2_file(self, path: str) -> tuple[int, int, int | None] | None:
+        """Map a gallery path (.MP4/.JPG/.LRF/.THM/.SCR) to (handle, data_type, known_size) on Pocket 2."""
+        base, _, ext = path.rpartition(".")
+        ext = ext.upper()
+        for f in self.media["files"]:
+            if f["path"].rpartition(".")[0] == base:
+                if ext in ("THM", "SCR"):
+                    return f["handle"], media.POCKET2_TYPE_THUMB, None
+                if ext == "LRF":
+                    size = f.get("lrf_size")
+                    return (f["handle"], media.POCKET2_TYPE_LRF, size) if size else None
+                if f["path"] == path:
+                    return f["handle"], media.POCKET2_TYPE_FULL, f["size"]
+        return None
+
+    def fetch_pocket2_range(self, handle: int, data_type: int, offset: int = 0, length: int = 0xFFFFFFFF,
+                            timeout: float = 6.0, cancel: Callable[[], bool] | None = None) -> bytes | None:
+        """Fetch a byte range (or whole thumbnail) from Osmo Pocket 2 via UDP 00/26 -> TCP 6001 00/27."""
+        link = self.datalink
+        if link is None or not link.ready.is_set():
+            return None
+        with self._p2_transfer_lock:
+            if cancel and cancel():
+                return None
+            with self._media_cond:
+                self._media_counter = self._media_counter % 0xFFF0 + 1
+                counter = self._media_counter
+                self._media_chunks[counter] = {}
+                self._media_last.pop(counter, None)
+            answer = self.request(0x00, 0x26,
+                                  media.pocket2_fetch_payload(counter, handle, data_type, offset, length),
+                                  timeout=3.0, quiet=True)
+            if not answer.get("ok"):
+                with self._media_cond:
+                    self._media_chunks.pop(counter, None)
+                    self._media_last.pop(counter, None)
+                return None
+            last_activity = time.monotonic()
+            seen = 0
+            complete = False
+            last_seq: int | None = None
+            with self._media_cond:
+                while not (cancel and cancel()):
+                    chunks = self._media_chunks.get(counter, {})
+                    n = len(chunks)
+                    if n != seen:
+                        seen = n
+                        last_activity = time.monotonic()
+                    last_seq = self._media_last.get(counter)
+                    if (last_seq is not None and n >= last_seq + 1
+                            and all((media.CHUNK_FILE, s) in chunks for s in range(last_seq + 1))):
+                        complete = True
+                        break
+                    if time.monotonic() - last_activity >= timeout:
+                        break
+                    self._media_cond.wait(0.1)
+                page = self._media_chunks.pop(counter, {})
+                self._media_last.pop(counter, None)
+            if not complete or last_seq is None:
+                max_seq = max((s for k, s in page if k == media.CHUNK_FILE), default=0)
+                with contextlib.suppress(OSError):
+                    link.send(0x00, 0x26, media.pocket2_abort_payload(counter, max_seq))
+                return None
+            with contextlib.suppress(OSError):
+                link.send(0x00, 0x26, media.pocket2_ack_payload(counter, 0x24))
+        first = page[(media.CHUNK_FILE, 0)]["data"]
+        if len(first) < media.POCKET2_TRANSFER_HEADER:
+            return None
+        body = bytearray(first[media.POCKET2_TRANSFER_HEADER:])
+        for s in range(1, last_seq + 1):
+            body.extend(page[(media.CHUNK_FILE, s)]["data"])
+        return bytes(body)
+
+    def fetch_pocket2_path_range(self, path: str, offset: int, length: int,
+                                 cancel: Callable[[], bool] | None = None) -> bytes | None:
+        resolved = self.resolve_pocket2_file(path)
+        if resolved is None:
+            return None
+        handle, data_type, total = resolved
+        if total is not None:
+            if offset >= total:
+                return b""
+            length = min(length, total - offset)
+        return self.fetch_pocket2_range(handle, data_type, offset, length, cancel=cancel)
 
     def list_media(self) -> dict:
         """Read the whole library (internal memory, then the dock's microSD): enter media mode, page
@@ -439,15 +629,16 @@ class App:
             self.media.update(state="listing", error=None)
             self.video_grace = time.monotonic() + 15
             if not self.state.in_media_mode() and not self.media_mode_refused:
-                answer = self.request(0x02, 0x0C, cam.ENTER_MEDIA)
+                answer = self._media_mode(True)
                 entered = bool(answer.get("ok"))
-                self.media_mode_refused = not entered
+                self.media_mode_refused = answer.get("code") == 0xE0
                 if entered:
                     for _ in range(40):
                         if self.state.in_media_mode():
                             break
                         time.sleep(0.1)
-                    time.sleep(1.7)                # the camera needs a moment before the first query
+                    # the camera needs a moment before the first query
+                    time.sleep(0.5 if self.pocket_model() == cam.POCKET2 else 1.7)
                 else:
                     log(f"No media mode ({answer.get('error')}): listing without it")
             sd_only = (self.registry.get(self.target) or {}).get("model_id") in SD_ONLY
@@ -475,7 +666,8 @@ class App:
                     if len(page) < media.PAGE_SIZE or not new:
                         break
                     cursor += len(page)            # pages overlap by one file; duplicates are skipped
-            result = sorted(files.values(), key=lambda f: (media.capture_time(f["name"]) or "", f["name"]), reverse=True)
+            result = sorted(files.values(), key=lambda f: (media.capture_time(f["name"]) or f["date"] or "", f["name"]),
+                            reverse=True)
             for f in result:
                 f["stamp"] = media.capture_time(f["name"]) or f["date"]
             self.media.update(state="idle", files=result, stores=stores, updated=time.time(), cached=False,
@@ -488,7 +680,7 @@ class App:
             return {"ok": False, "error": str(error)}
         finally:
             if not self.media_hold and not self.downloader.active() and not self.media_mode_refused:
-                self.request(0x02, 0x0C, cam.LEAVE_MEDIA)
+                self._media_mode(False)
                 self.video_grace = time.monotonic() + 8
             self._media_lock.release()
 
@@ -506,7 +698,7 @@ class App:
         if self._media_lock.locked() or (not on and self.downloader.active()) or self.media_mode_refused:
             return {"ok": True}       # list_media handles the mode itself; downloads keep it
         self.video_grace = time.monotonic() + (10 if on else 8)
-        answer = self.request(0x02, 0x0C, cam.ENTER_MEDIA if on else cam.LEAVE_MEDIA)
+        answer = self._media_mode(on)
         self.media_mode_refused = answer.get("code") == 0xE0
         return answer
 
@@ -530,7 +722,7 @@ class App:
                 if want and not in_media:
                     # Only an accepted request earns the video watchdog's grace: if the camera is gone (flat
                     # battery, Wi-Fi off) the session must be allowed to time out and reconnect.
-                    answer = self.request(0x02, 0x0C, cam.ENTER_MEDIA, quiet=True)
+                    answer = self._media_mode(True, quiet=True)
                     if answer.get("ok"):
                         self.video_grace = time.monotonic() + 10
                     self.media_mode_refused = answer.get("code") == 0xE0
@@ -538,7 +730,7 @@ class App:
                     # (the Osmo Pocket 3 reports its own on-screen gallery the same way, and refuses this)
                     last_leave = time.monotonic()
                     self.video_grace = time.monotonic() + 8
-                    self.media_mode_refused = self.request(0x02, 0x0C, cam.LEAVE_MEDIA).get("code") == 0xE0
+                    self.media_mode_refused = self._media_mode(False).get("code") == 0xE0
             except Exception as error:  # noqa: BLE001 - never let this thread die
                 log(f"Media mode keeper: {error}")
 
@@ -568,7 +760,9 @@ class App:
         if f is None:
             return {"ok": False, "error": "file not in the list (refresh the gallery)"}
         self._media_action += 1
-        result = self.request(0x02, 0xBF, media.favourite_payload(f["handle"], self._media_action, on))
+        result = self.request(0x02, 0xBF,
+                              media.favourite_payload(f["handle"], self._media_action, on,
+                                                      pocket2=self.pocket_model() == cam.POCKET2))
         if result.get("ok"):
             f["starred"] = on
             self._save_media()
@@ -590,7 +784,11 @@ class App:
                 failed.append(path)
                 continue
             self._media_action += 1
-            result = self.request(0x00, 0x28, media.delete_payload(f["handle"], self._media_action), timeout=6)
+            result = self.request(
+                0x00, 0x28,
+                media.delete_payload(f["handle"], self._media_action, pocket2=self.pocket_model() == cam.POCKET2),
+                timeout=6,
+            )
             if result.get("ok"):
                 deleted.append(path)
                 self.media["files"] = [x for x in self.media["files"] if x is not f]
@@ -604,8 +802,10 @@ class App:
         return {"ok": True, "deleted": len(deleted)}
 
     def _fetch_file(self, storage: int, path: str) -> bytes | None:
-        """A small camera file (a thumbnail) over HTTP, None when it isn't there. Raises ConnectionRefusedError
-        on a shared network where the camera sends no files."""
+        """A small camera file (a thumbnail) over HTTP or Pocket 2 TCP 6001, None when it isn't there.
+        Raises ConnectionRefusedError on a shared network where the camera sends no files."""
+        if self.pocket_model() == cam.POCKET2:
+            return self.fetch_pocket2_path_range(path, 0, 0xFFFFFFFF)
         try:
             with urllib.request.urlopen(media.http_url(storage, path, self.camera_host), timeout=6) as response:
                 return response.read()
@@ -625,7 +825,7 @@ class App:
         try:
             if data is None:
                 tries = [path]
-                if "." + ext.upper() in media.THUMB_EXTS:   # the camera may keep it under the other extension
+                if self.pocket_model() != cam.POCKET2 and "." + ext.upper() in media.THUMB_EXTS:
                     tries += [stem + other for other in media.THUMB_EXTS if other != "." + ext.upper()]
                 for attempt in tries:
                     data = self._fetch_file(storage, attempt)
@@ -695,10 +895,11 @@ class App:
     def use_camera(self, address: str, name: str) -> None:
         """Connecting to a camera: start from a clean state when it isn't the one shown so far (status,
         topics, settings and gallery belong to a camera), and point downloads at its folder."""
+        model_id = (self.registry.get(address) or self.nearby.get(address) or {}).get("model_id")
         if self.state_camera != address:
             if self.state_camera is not None:
                 self.downloader.cancel_all()
-            self.state = CameraState()
+            self.state = CameraState(model_id)
             with self.frame_cond:            # the last picture belongs to the previous camera
                 self.latest_frame, self.last_frame = None, 0.0
             self.media = {"state": "idle", "error": None, "updated": None, "stores": {}, "files": []}
@@ -710,6 +911,9 @@ class App:
             self.media_hold = False
             self.media_mode_refused = False
             self.state_camera = address
+        elif self.state.model_id is None and model_id is not None:
+            self.state.model_id = model_id
+        self.downloader.fetch_range = self.fetch_pocket2_path_range if model_id == cam.POCKET2 else None
         self.downloader.sub = "".join(ch for ch in (name or address) if ch.isalnum() or ch in "-_ ").strip() or "camera"
 
     def on_seen(self, entry: dict) -> None:

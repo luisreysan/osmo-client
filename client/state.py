@@ -9,16 +9,19 @@ from camlink import camera as cam
 
 
 class CameraState:
-    def __init__(self) -> None:
+    def __init__(self, model_id: int | None = None) -> None:
         self._lock = threading.Lock()
+        self.model_id = model_id
         self.connected = False
         self.status: dict | None = None     # last 02/80 push
         self.storage: dict | None = None    # last storage counters outside playback (playback zeroes them)
         self.raw_status = b""
+        self.shot_params: dict | None = None  # last 02/81 push (Osmo Pocket 2 exposure + submodes)
+        self._pocket2_mode: int | None = None
         self.battery: dict | None = None
         self.stores: dict[str, dict] = {}    # 02/DC: storage by store (sd / internal), last non-zero values
         self.attitude: dict | None = None   # Osmo Pocket gimbal (04/05 push)
-        self.facing: str | None = None      # Osmo Pocket 3: "you" / "away" (04/27 push)
+        self.facing: str | None = None      # Osmo Pocket: "you" / "away" (04/27 push)
         self.last_facing = 0.0
         self.last_attitude = 0.0
         self.topics: dict[str, dict] = {}   # name -> {data, count, t}
@@ -26,6 +29,7 @@ class CameraState:
         self.caps_version = 0               # bumped whenever a table changes
         self.settings: dict | None = None   # exposure / format read back from the camera
         self.last_status = 0.0
+        self.last_shot_params = 0.0
         self.last_battery = 0.0
         self.last_settings = 0.0
 
@@ -48,6 +52,22 @@ class CameraState:
             self.battery = battery
             self.last_battery = time.monotonic()
 
+    def update_battery_center(self, payload: bytes) -> None:
+        battery = cam.parse_battery_center(payload)
+        if battery is None:
+            return
+        with self._lock:
+            self.battery = battery
+            self.last_battery = time.monotonic()
+
+    def update_shot_params(self, payload: bytes) -> None:
+        shot = cam.parse_shot_params(payload)
+        if shot is None:
+            return
+        with self._lock:
+            self.shot_params = shot
+            self.last_shot_params = time.monotonic()
+
     def update_attitude(self, payload: bytes) -> None:
         attitude = cam.parse_attitude(bytes(payload))
         if attitude is not None:
@@ -61,7 +81,7 @@ class CameraState:
                 self.last_facing = time.monotonic()
 
     def facing_now(self) -> str | None:
-        """Which way an Osmo Pocket 3 faces: "you" (turned 180°) or "away", while it reports it."""
+        """Which way an Osmo Pocket faces: "you" (turned 180°) or "away", while it reports it."""
         with self._lock:
             return self.facing if time.monotonic() - self.last_facing < 2 else None
 
@@ -72,7 +92,12 @@ class CameraState:
 
     def zoom(self) -> float | None:
         with self._lock:
-            return self._topic("cam_lens_state", cam.zoom_from_lens_state)
+            z = self._topic("cam_lens_state", cam.zoom_from_lens_state)
+            if z is not None:
+                return z
+            if self.shot_params is not None and time.monotonic() - self.last_shot_params <= 5:
+                return self.shot_params.get("zoom")
+            return None
 
     def update_stores(self, payload: bytes) -> None:
         """02/DC. In playback the camera reports zeros for the microSD: keep the last real values."""
@@ -110,34 +135,71 @@ class CameraState:
             self.settings = settings
             self.last_settings = time.monotonic()
 
+    def _capture_mode_locked(self) -> int | None:
+        if not self.status:
+            return None
+        if self.model_id == cam.POCKET2:
+            mode = cam.pocket2_capture_mode(self.status["work_mode"], self.shot_params)
+            if mode is not None:
+                self._pocket2_mode = mode
+                return mode
+            return self._pocket2_mode if self._pocket2_mode is not None else cam.MODE_VIDEO
+        return self.status["capture_mode"]
+
     def capture_mode(self) -> int | None:
         with self._lock:
-            return self.status["capture_mode"] if self.status else None
+            return self._capture_mode_locked()
 
     def _recent(self, flag: str) -> bool:
         with self._lock:
             return bool(self.status and self.status[flag] and time.monotonic() - self.last_status < 2)
 
+    def work_mode(self) -> int | None:
+        with self._lock:
+            return self.status["work_mode"] if self.status else None
+
     def in_playback(self) -> bool:
         return self._recent("playback")
 
     def in_media_mode(self) -> bool:
+        if self.model_id == cam.POCKET2:
+            with self._lock:
+                return bool(self.status and self.status["work_mode"] == 7 and time.monotonic() - self.last_status < 2)
         return self._recent("media_mode")
 
     def _exposure(self, now: float) -> dict | None:
         topic = self.topics.get("cam_expo_param")
-        if not topic or now - topic["t"] > 5:
-            return None
-        return cam.exposure_from_topic(topic["data"])
+        if topic and now - topic["t"] <= 5:
+            return cam.exposure_from_topic(topic["data"])
+        if self.shot_params is not None and now - self.last_shot_params <= 5:
+            return {k: self.shot_params[k] for k in ("iso", "shutter", "ev", "meter")}
+        return None
 
     def _topic(self, name: str, parse):
         """A topic the camera pushes only when it changes (and once on subscribing): no age limit."""
         topic = self.topics.get(name)
         return parse(topic["data"]) if topic else None
 
+    def _image_locked(self, now: float) -> dict | None:
+        image = self._topic("cam_image_effect", cam.image_from_topic)
+        if image is not None:
+            return image
+        if self.shot_params is not None and now - self.last_shot_params <= 5:
+            color = self.shot_params["color"]
+            return {"color": color, "log": color in cam.LOG_COLOR_MODES}
+        return None
+
+    def _lapse_locked(self, now: float) -> dict | None:
+        lapse = self._topic("cam_lapse_param", cam.lapse_from_topic)
+        if lapse is not None:
+            return lapse
+        if self.shot_params is not None and now - self.last_shot_params <= 5:
+            return self.shot_params.get("lapse")
+        return None
+
     def lapse(self) -> dict | None:
         with self._lock:
-            return self._topic("cam_lapse_param", cam.lapse_from_topic)
+            return self._lapse_locked(time.monotonic())
 
     @staticmethod
     def _quality(mode: int, storage: dict) -> tuple[str | None, float | None]:
@@ -168,8 +230,8 @@ class CameraState:
                 "storage": None,
                 "battery": self.battery if now - self.last_battery < 10 else None,
                 "exposure": self._exposure(now),
-                "image": self._topic("cam_image_effect", cam.image_from_topic),
-                "lapse": self._topic("cam_lapse_param", cam.lapse_from_topic),
+                "image": self._image_locked(now),
+                "lapse": self._lapse_locked(now),
                 "stores": dict(self.stores),
                 "settings": self.settings if self.connected and now - self.last_settings < 10 else None,
                 "raw_status": self.raw_status.hex() if fresh else "",
@@ -177,14 +239,14 @@ class CameraState:
                 "caps_version": self.caps_version,
             }
             if status:
-                mode = status["capture_mode"]
+                mode = self._capture_mode_locked()
                 snap["record"] = {"state": cam.RECORD_STATES[status["record_state"]], "elapsed": status["elapsed"],
                                   "storing": status["storing"], "photo_busy": status["photo_busy"]}
-                snap.update(capture_mode=mode, capture_mode_name=cam.MODES.get(mode, f"0x{mode:02x}"),
+                snap.update(capture_mode=mode, capture_mode_name=cam.MODES.get(mode, f"0x{mode:02x}") if mode is not None else None,
                             photo_mode=mode in cam.PHOTO_MODES, playback=status["playback"],
                             media_mode=status["media_mode"])
             if status and self.storage:
-                mode = status["capture_mode"]
+                mode = snap["capture_mode"]
                 quality, bitrate = self._quality(mode, self.storage)
                 settings = snap["settings"]
                 if settings and mode == cam.MODE_SLOWMO and settings.get("fps_code") in (7, 8):

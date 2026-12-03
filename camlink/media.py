@@ -28,7 +28,9 @@ Favourite and delete (OpenPocketCine's notes; the delete layout is the one osmos
 Osmo Nano:
 
     favourite         02/BF [01 01 <handle u32> <counter u32> 00 <0|1> 00 00 00]
+                      (Osmo Pocket 2 puts <0|1> in byte 1 and 01 in byte 11)
     delete            00/28 [01 <handle u32> <counter u32> 00 01 00 00 00 01 01 00 00]   never re-sent
+                      (Osmo Pocket 2 omits the trailing 01 01 00 00: 1 + 4*N + 9 bytes)
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ import re
 import struct
 from datetime import datetime
 
+from .camera import FRAME_RATES
 from .protocol import CAMERA_HOST
 
 CURSOR_INTERNAL = 0x40000001
@@ -45,11 +48,15 @@ PAGE_SIZE = 0x2D
 FILE_TYPES = {0x00: "photo", 0x03: "video"}
 EXT_TYPES = {"JPG": "photo", "JPEG": "photo", "DNG": "photo", "MP4": "video", "MOV": "video"}
 THUMB_EXTS = (".THM", ".SCR")          # the Osmo Nano's thumbnails are .THM; other models may only keep .SCR
-CHUNK_DATA, CHUNK_END = 0x01, 0x03
+CHUNK_DATA, CHUNK_END, CHUNK_FILE = 0x01, 0x03, 0x21
 # Bytes 2-3 of a chunk: its length with the 10-byte sub-header (bits 0-11); 0x1000 marks the last data chunk
 # of the list. The end chunk can arrive before the data (an Osmo Pocket 3 sends it first, then repeats it
 # every 0.2 s), so a page is complete when its last data chunk and every one before it arrived.
 CHUNK_LAST = 0x1000
+# Osmo Pocket 2 file transfers over TCP 6001 (00/26 sub=0x20 -> 00/27 type=0x21 chunks; 13-byte header on seq 0).
+POCKET2_TYPE_FULL, POCKET2_TYPE_THUMB, POCKET2_TYPE_LRF = 0x00, 0x02, 0x12
+POCKET2_ENTRY_SIZE = 67
+POCKET2_TRANSFER_HEADER = 13
 
 _NAME = re.compile(rb"\x0d(.)([\x20-\x7e]{5,})", re.S)
 _PATH = re.compile(rb"\x1a.\x00\x00\x00([\x01\x02])([\x20-\x7e]{3,})\x00", re.S)
@@ -69,7 +76,24 @@ def parse_chunk(payload: bytes) -> dict | None:
         return None
     return {"type": payload[1], "counter": int.from_bytes(payload[4:6], "little"),
             "seq": int.from_bytes(payload[6:8], "little"), "data": payload[10:],
-            "last": payload[1] == CHUNK_DATA and bool(int.from_bytes(payload[2:4], "little") & CHUNK_LAST)}
+            "last": payload[1] in (CHUNK_DATA, CHUNK_FILE) and bool(int.from_bytes(payload[2:4], "little") & CHUNK_LAST)}
+
+
+def pocket2_ack_payload(counter: int, sub: int = 0x04) -> bytes:
+    """00/26 transfer-complete acknowledgement on Osmo Pocket 2 (sub 0x04 for lists, 0x24 for files)."""
+    return bytes((0x4A, sub, 0x0E, 0x10)) + struct.pack("<I", counter) + bytes(2) + struct.pack("<I", 1)
+
+
+def pocket2_fetch_payload(counter: int, handle: int, data_type: int, offset: int = 0,
+                          length: int = 0xFFFFFFFF) -> bytes:
+    """00/26 sub=0x20 file / thumbnail / LRF proxy download request (48 bytes) on Osmo Pocket 2."""
+    return (bytes.fromhex("4a203010") + struct.pack("<I", counter) + bytes(2)
+            + struct.pack("<IHBBII", handle, 1, data_type, 0, offset, length) + bytes(22))
+
+
+def pocket2_abort_payload(counter: int, seq: int = 0) -> bytes:
+    """00/26 sub=0x02 cancel an in-flight TCP 6001 file transfer on Osmo Pocket 2."""
+    return bytes.fromhex("4a020f10") + struct.pack("<I", counter) + bytes(2) + struct.pack("<IB", seq, 0)
 
 
 def page_complete(chunks: dict, end_settled: bool) -> bool:
@@ -98,12 +122,15 @@ def capture_time(name: str) -> str | None:
     return f"{m[1]}-{m[2]}-{m[3]} {m[4]}:{m[5]}:{m[6]}" if m else None
 
 
-def favourite_payload(handle: int, counter: int, on: bool) -> bytes:
+def favourite_payload(handle: int, counter: int, on: bool, pocket2: bool = False) -> bytes:
+    if pocket2:
+        return bytes((1, 1 if on else 0)) + struct.pack("<II", handle, counter) + bytes((0, 1, 0, 0, 0))
     return bytes((1, 1)) + struct.pack("<II", handle, counter) + bytes((0, 1 if on else 0, 0, 0, 0))
 
 
-def delete_payload(handle: int, counter: int) -> bytes:
-    return bytes((1,)) + struct.pack("<II", handle, counter) + bytes((0,)) + struct.pack("<I", 1) + bytes((1, 1, 0, 0))
+def delete_payload(handle: int, counter: int, pocket2: bool = False) -> bytes:
+    head = bytes((1,)) + struct.pack("<II", handle, counter) + bytes((0,)) + struct.pack("<I", 1)
+    return head if pocket2 else head + bytes((1, 1, 0, 0))
 
 
 def _starred(data: bytes, tag: int, end: int) -> bool:
@@ -126,9 +153,53 @@ def _frame_rate(data: bytes, start: int, end: int) -> float | None:
     return rate
 
 
+def parse_pocket2_manifest(data: bytes) -> list[dict]:
+    """Osmo Pocket 2 manifest: <count u32><total_len u32> followed by `count` fixed-size entries
+    (67 bytes with request flag 0x0d, 63 bytes with flag 0x00; e[17] holds the trailing metadata length)."""
+    if len(data) < 8:
+        return []
+    count, total_len = struct.unpack_from("<II", data, 0)
+    if not count or total_len <= 8 or (total_len - 8) % count != 0 or len(data) < total_len:
+        return []
+    entry_size = (total_len - 8) // count
+    if entry_size not in (POCKET2_ENTRY_SIZE, 63):
+        return []
+    lrf_offset = entry_size - 26
+    files = []
+    for i in range(count):
+        e = data[8 + i * entry_size: 8 + (i + 1) * entry_size]
+        mtime, size, handle, duration = struct.unpack_from("<IIIH", e, 0)
+        fps_code, res_code, type_byte = e[14], e[15], e[16]
+        kind = FILE_TYPES.get(type_byte) or ("photo" if type_byte in (0x01, 0x04) else ("video" if duration else "photo"))
+        folder, index = handle >> 16, handle & 0xFFFF
+        ext = "MP4" if kind == "video" else ("DNG" if type_byte == 0x01 else "JPG")
+        stem = f"DJI_{index:04d}"
+        name = f"{stem}.{ext}"
+        lrf_size = struct.unpack_from("<I", e, lrf_offset)[0] if kind == "video" else None
+        starred = (e[24] == 1) if kind == "video" else (e[19] == 1 if type_byte == 0x04 else e[23] == 1)
+        files.append({
+            "name": name,
+            "path": f"DCIM/{folder}MEDIA/{name}",
+            "thumb": f"DCIM/{folder}MEDIA/{stem}.THM",
+            "storage": 0,
+            "handle": handle,
+            "size": size,
+            "duration": duration if kind == "video" else None,
+            "type": kind,
+            "date": _fat_time(mtime),
+            "starred": starred,
+            "fps": FRAME_RATES.get(fps_code) if kind == "video" else None,
+            "res_code": res_code if kind == "video" else None,
+            "lrf_size": lrf_size or None,
+        })
+    return files
+
+
 def parse_manifest(data: bytes) -> list[dict]:
     """The records of one listing page, newest first."""
     names = [(m.start(), m.group(2)) for m in _NAME.finditer(data) if len(m.group(2)) == m.group(1)[0]]
+    if not names:
+        return parse_pocket2_manifest(data)
     by_stem: dict[tuple[int, str], str] = {}     # (1 file | 2 thumbnail, file name without extension) -> path
     for m in _PATH.finditer(data):
         value = m.group(2).decode("ascii", "replace")

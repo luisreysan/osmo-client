@@ -755,7 +755,9 @@ class App:
         if f is None:
             return {"ok": False, "error": "file not in the list (refresh the gallery)"}
         self._media_action += 1
-        result = self.request(0x02, 0xBF, media.favourite_payload(f["handle"], self._media_action, on))
+        result = self.request(0x02, 0xBF,
+                              media.favourite_payload(f["handle"], self._media_action, on,
+                                                      pocket2=self.pocket_model() == cam.POCKET2))
         if result.get("ok"):
             f["starred"] = on
             self._save_media()

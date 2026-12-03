@@ -747,7 +747,7 @@ point.
 ## 12. Models
 
 Model ids in the BLE advertisement (from [osmosis](https://github.com/KonradIT/osmosis)). The Osmo Nano,
-the Osmo Pocket 2 (with Do-It-All Handle), the Osmo Pocket 3 and the Osmo Action 4 are tested with Osmo Client.
+the Osmo Pocket 2 (with Do-It-All Handle), the Osmo Pocket 3 and the Osmo Action 4 are tested with both apps.
 
 | id | model | notes |
 |---|---|---|
@@ -761,7 +761,7 @@ the Osmo Pocket 2 (with Do-It-All Handle), the Osmo Pocket 3 and the Osmo Action
 | `0x0020` | Osmo Pocket 3 | tested with both apps: H.264 live view; gimbal, zoom, formats (7.2), gallery (9) |
 | `0x0021` | Osmo Pocket 4 | H.265 live view; gimbal, zoom (12.1) |
 | `0x0022` | Osmo Pocket 4P | H.265 live view; gimbal, zoom (12.1); BLE name `OsmoPocket4P-…` |
-| `0x0087` | Osmo Pocket 2 | tested with Osmo Client (requires Do-It-All Handle): H.264 live view, gimbal, zoom, TCP 6001 gallery (12.2) |
+| `0x0087` | Osmo Pocket 2 | tested with both apps (requires Do-It-All Handle): H.264 live view, gimbal, zoom, TCP 6001 gallery (12.2) |
 
 ### 12.1 Osmo Pocket 3 / 4 / 4P
 
@@ -818,10 +818,12 @@ Verified against a real Osmo Pocket 2 (`0x0087`, BLE name `DJIPocket-XXXXXX`) wi
 attached (required for BLE and Wi-Fi). It uses the same DUML framing and UDP 9004 datalink as newer models,
 with older-generation session, mode, zoom and media details:
 
-- **BLE**: wait ~0.8 s after subscribing to `FFF4`/`FFF5` before sending the pairing frame, and address
-  pairing (`07/45`) and Wi-Fi credentials (`07/07`, `07/0E`) to receiver `0x1B` (the Do-It-All Handle)
-  instead of `0x07` (no `00/2B` or `53/10` wake needed). Battery pushes arrive as `05/06` over both BLE and
-  UDP (`percent` at byte 25, `voltage` mV u16 at 12, `current` mA i16 at 14, `temp` 0.1 °C i16 at 23).
+- **BLE**: advertises `0x0087` (`DJIPocket-XXXXXX`). Uses the same `FFF4`/`FFF5` pairing (`07/45`) and SoftAP
+  credential reads (`07/07`, `07/0E`) on receiver `0x07` as newer models, with short post-subscribe settle
+  delays. Receiver `0x1B` (the Do-It-All Handle, `00/01` version `"ion,wms211,-0.00.29.94,202"`) is addressed
+  for UDP `07/07` presence, TCP 6001 `07/45` auth, and BLE `07/39 [00]` (replies 1-byte `00`). Battery pushes
+  arrive as `05/06` over both BLE and UDP (`percent` at byte 25, `voltage` mV u16 at 12, `current` mA i16 at
+  14, `temp` 0.1 °C i16 at 23).
 - **UDP 9004 session**: no TCP 7001 poke. Link packets (`HANDSHAKE` and `ACK`) use `seq = 0`, `HANDSHAKE`
   repeats every 0.5 s, and `DATA` routing chains from the camera's last acknowledged cursor with `counter`
   starting at `1`. Send startup/presence commands (`00/2B [04 00]` → `0xF0`, `03/DA [05 FF FF FF FF]` →
@@ -837,9 +839,12 @@ with older-generation session, mode, zoom and media details:
   hyperlapse, `07` media download). Live exposure (`iso`, `shutter`, `ev` at byte 6, `meter` at 47), colour
   profile (`02/42`: `0x00` Normal, `0x34` D-Cinelike, read back at byte 31), timelapse/hyperlapse settings
   (`75:81`), and live zoom factor (`89:91`, u16 / 100) push in `02/81`. 2.7K 16:9 uses resolution code `0x1F`
-  (`02/18` byte 2 = `1`); Slow-mo is 1080p 120/240 fps; photo formats (`02/12`) use size `4` (16 MP) and `5`
-  (64 MP) in 4:3 (`0`) or 16:9 (`1`).
-- **Gimbal and zoom**: `04/05` attitude is 45 bytes with the same pan/tilt/mode offsets as the Pocket 3.
+  (`02/18` byte 2 = `1`); Slow-mo is 1080p 120/240 fps (conformed in-camera to 29.97 fps H.264 with no `.LRF`
+  proxy); photo formats (`02/12`) use size `4` (16 MP) and `5` (64 MP) in 4:3 (`0`) or 16:9 (`1`), and `02/16`
+  / `02/17` selects RAW (`00`), JPEG (`01`), or JPEG+RAW (`02`). `02/A0` returns a 10-byte audio reply; `02/8E`
+  `0x0038` (Selfie Flip) answers `E3`.
+- **Gimbal and zoom**: `04/05` attitude is 45 bytes with the same pan/tilt/mode offsets and `@24..@39`
+  `(x, w, y, z)` unit quaternion as the Pocket 3, and `04/27` pushes the same 5-byte facing flag (`@2 & 0x40`).
   Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV), and `[00 00]` (direction lock);
   when already in that base mode `04/4C` replies `0x06`, after which `04/50 [00 04 01 00|01]` still switches
   between follow and tilt locked. Zoom uses `02/34` → `0x01`: `08 00 00 <speed 1..9> <01 in, 00 out>` at
@@ -850,6 +855,7 @@ with older-generation session, mode, zoom and media details:
   back as raw DUML frames over TCP `6001`:
   - **List**: same `00/26` `list_payload`; `00/27` type `0x01` returns `<count u32><total_len u32>` followed
     by `count` 67-byte entries (`mtime u32`, `size u32`, `handle u32` = `folder<<16 | index`, `duration u16`,
-    `fps u8`, `res u8`, `type u8`, `.LRF` proxy size u32 at offset 41). Acknowledge completion with `00/26`
-    `4a 04 0e 10 <counter u32> 00 00 01 00 00 00`.
+    `fps u8`, `res u8`, `type u8`, favourite flag at byte 23 for photos / byte 24 for videos, `.LRF` proxy size
+    u32 at offset 41). Acknowledge completion with `00/26` `4a 04 0e 10 <counter u32> 00 00 01 00 00 00`.
   - **Files, thumbnails and `.LRF` proxies**: request with `00/26` `4a 20 30 10 <counter u32> 00 00 <handle u32> 01 00 <type u8> 00 <offset u32> <length u32> 00×22` (`type`: `0x00` full file, `0x02` JPEG thumbnail, `0x12` `.LRF` proxy; supports arbitrary byte ranges). Data arrives as `00/27` type `0x21` chunks (`seq = 0` starts with a 13-byte header; `wlen & 0x1000` marks the last chunk). Acknowledge with `00/26` sub `0x24`, or abort with `4a 02 0f 10 <counter u32> 00 00 <seq u32> 00`. Slice large transfers (e.g. 1 MB) so 16-bit chunk `seq` never wraps.
+  - **Favourite and delete**: `02/BF` uses byte 1 for On/Off (`01 <01|00> <handle u32> <counter u32> 00 01 00 00 00`, reply `00 00`) and updates manifest byte 23 (photo) or 24 (video). The Nano/Pocket 3 18-byte `00/28` delete payload is rejected (`E1`).

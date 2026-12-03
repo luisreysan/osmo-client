@@ -120,7 +120,9 @@ def capture_time(name: str) -> str | None:
     return f"{m[1]}-{m[2]}-{m[3]} {m[4]}:{m[5]}:{m[6]}" if m else None
 
 
-def favourite_payload(handle: int, counter: int, on: bool) -> bytes:
+def favourite_payload(handle: int, counter: int, on: bool, pocket2: bool = False) -> bytes:
+    if pocket2:
+        return bytes((1, 1 if on else 0)) + struct.pack("<II", handle, counter) + bytes((0, 1, 0, 0, 0))
     return bytes((1, 1)) + struct.pack("<II", handle, counter) + bytes((0, 1 if on else 0, 0, 0, 0))
 
 
@@ -176,7 +178,7 @@ def parse_pocket2_manifest(data: bytes) -> list[dict]:
             "duration": duration if kind == "video" else None,
             "type": kind,
             "date": _fat_time(mtime),
-            "starred": False,
+            "starred": (e[24] == 1) if kind == "video" else (e[23] == 1),
             "fps": FRAME_RATES.get(fps_code) if kind == "video" else None,
             "res_code": res_code if kind == "video" else None,
             "lrf_size": lrf_size or None,

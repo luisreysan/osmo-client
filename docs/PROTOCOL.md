@@ -849,10 +849,11 @@ with older-generation session, mode, zoom and media details:
   (`0`) or 16:9 (`1`), and `02/16` / `02/17` selects RAW `.DNG` (`00`), JPEG (`01`), or JPEG+RAW (`02`).
   Tap-to-focus sends `02/22 [02]` + 21-byte `02/30` (`<x f32><y f32> 00×13`) with spot metering `02/68 [08]` +
   20-byte `02/32` (`round(y*8)*12 + round(x*12)` on a 12×8 grid). Glamour uses `02/8E` pid `0x0025` (12 bytes:
-  byte 0 master `00`/`01`, bytes 1..6 six `0..100` sliders). Audio uses `02/8E` pid `0x0020` (`01` Mono, `02`
-  Stereo), 10-byte `02/A0` GET replies (`00` + 9 bytes), and 27-byte `02/9F` SETs (those 9 bytes zero-padded;
-  Wind bit 0 of byte 2, Audio Zoom bit 6 of byte 0, Direction All/Front/Front&Back in byte 2 `1x`/`3x`/`Bx`);
-  `02/8E` `0x0038` (Selfie Flip) answers `E3`.
+  `[master 00|01, slim 50..90, smooth 0..80, brighten 0..100, eyes 50..90, lipstick 0..100, blush 0..100,
+  00×5]`). Audio uses `02/8E` pid `0x0020` (`01` Mono, `02` Stereo), 10-byte `02/A0` GET replies (`00` + 9
+  bytes), and 27-byte `02/9F` SETs (those 9 bytes zero-padded; Wind bit 0 of byte 2, Volume Amplification Auto
+  bit 3 of byte 2 + byte 3 `01` Low / `05` Medium / `09` High, Audio Zoom bit 6 of byte 0, Direction
+  All/Front/Front&Back in byte 2 `1x`/`3x`/`Bx`); `02/8E` `0x0038` (Selfie Flip) answers `E3`.
 - **Gimbal, ActiveTrack and zoom**: `04/05` attitude is 45 bytes with the same pan/tilt/mode offsets and
   `@24..@39` `(x, w, y, z)` unit quaternion as the Pocket 3, and `04/27` pushes the same 5-byte facing flag
   (`@2 & 0x40`). Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV), and `[00 00]`

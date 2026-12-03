@@ -779,7 +779,11 @@ class App:
                 failed.append(path)
                 continue
             self._media_action += 1
-            result = self.request(0x00, 0x28, media.delete_payload(f["handle"], self._media_action), timeout=6)
+            result = self.request(
+                0x00, 0x28,
+                media.delete_payload(f["handle"], self._media_action, pocket2=self.pocket_model() == cam.POCKET2),
+                timeout=6,
+            )
             if result.get("ok"):
                 deleted.append(path)
                 self.media["files"] = [x for x in self.media["files"] if x is not f]

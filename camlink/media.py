@@ -28,7 +28,9 @@ Favourite and delete (OpenPocketCine's notes; the delete layout is the one osmos
 Osmo Nano:
 
     favourite         02/BF [01 01 <handle u32> <counter u32> 00 <0|1> 00 00 00]
+                      (Osmo Pocket 2 puts <0|1> in byte 1 and 01 in byte 11)
     delete            00/28 [01 <handle u32> <counter u32> 00 01 00 00 00 01 01 00 00]   never re-sent
+                      (Osmo Pocket 2 omits the trailing 01 01 00 00: 1 + 4*N + 9 bytes)
 """
 
 from __future__ import annotations
@@ -126,8 +128,9 @@ def favourite_payload(handle: int, counter: int, on: bool, pocket2: bool = False
     return bytes((1, 1)) + struct.pack("<II", handle, counter) + bytes((0, 1 if on else 0, 0, 0, 0))
 
 
-def delete_payload(handle: int, counter: int) -> bytes:
-    return bytes((1,)) + struct.pack("<II", handle, counter) + bytes((0,)) + struct.pack("<I", 1) + bytes((1, 1, 0, 0))
+def delete_payload(handle: int, counter: int, pocket2: bool = False) -> bytes:
+    head = bytes((1,)) + struct.pack("<II", handle, counter) + bytes((0,)) + struct.pack("<I", 1)
+    return head if pocket2 else head + bytes((1, 1, 0, 0))
 
 
 def _starred(data: bytes, tag: int, end: int) -> bool:
@@ -151,15 +154,20 @@ def _frame_rate(data: bytes, start: int, end: int) -> float | None:
 
 
 def parse_pocket2_manifest(data: bytes) -> list[dict]:
-    """Osmo Pocket 2 manifest: <count u32><total_len u32> followed by `count` fixed 67-byte entries."""
+    """Osmo Pocket 2 manifest: <count u32><total_len u32> followed by `count` fixed-size entries
+    (67 bytes with request flag 0x0d, 63 bytes with flag 0x00; e[17] holds the trailing metadata length)."""
     if len(data) < 8:
         return []
     count, total_len = struct.unpack_from("<II", data, 0)
-    if not count or total_len != 8 + count * POCKET2_ENTRY_SIZE or len(data) < total_len:
+    if not count or total_len <= 8 or (total_len - 8) % count != 0 or len(data) < total_len:
         return []
+    entry_size = (total_len - 8) // count
+    if entry_size not in (POCKET2_ENTRY_SIZE, 63):
+        return []
+    lrf_offset = entry_size - 26
     files = []
     for i in range(count):
-        e = data[8 + i * POCKET2_ENTRY_SIZE: 8 + (i + 1) * POCKET2_ENTRY_SIZE]
+        e = data[8 + i * entry_size: 8 + (i + 1) * entry_size]
         mtime, size, handle, duration = struct.unpack_from("<IIIH", e, 0)
         fps_code, res_code, type_byte = e[14], e[15], e[16]
         kind = FILE_TYPES.get(type_byte) or ("video" if duration else "photo")
@@ -167,7 +175,8 @@ def parse_pocket2_manifest(data: bytes) -> list[dict]:
         ext = "MP4" if kind == "video" else "JPG"
         stem = f"DJI_{index:04d}"
         name = f"{stem}.{ext}"
-        lrf_size = struct.unpack_from("<I", e, 41)[0] if kind == "video" else None
+        lrf_size = struct.unpack_from("<I", e, lrf_offset)[0] if kind == "video" else None
+        starred = (e[24] == 1) if kind == "video" else (e[19] == 1 if type_byte == 0x04 else e[23] == 1)
         files.append({
             "name": name,
             "path": f"DCIM/{folder}MEDIA/{name}",
@@ -178,7 +187,7 @@ def parse_pocket2_manifest(data: bytes) -> list[dict]:
             "duration": duration if kind == "video" else None,
             "type": kind,
             "date": _fat_time(mtime),
-            "starred": (e[24] == 1) if kind == "video" else (e[23] == 1),
+            "starred": starred,
             "fps": FRAME_RATES.get(fps_code) if kind == "video" else None,
             "res_code": res_code if kind == "video" else None,
             "lrf_size": lrf_size or None,

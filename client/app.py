@@ -396,9 +396,13 @@ class App:
                 tilt, pan = self._stick
                 held = (tilt or pan) and now - self._stick_seen < 0.5
                 if held and link is not None:
-                    attitude = self.state.gimbal()
-                    if attitude and abs(attitude["pan"]) > cam.FLIPPED_YAW:
-                        pan = -pan           # turned 180°: left and right swap
+                    facing = self.state.facing_now()
+                    if facing == "you":
+                        pan = -pan           # turned 180° (04/27 latch): left and right swap without a 165° wall
+                    elif facing is None and self.pocket_model() != cam.POCKET2:
+                        attitude = self.state.gimbal()
+                        if attitude and abs(attitude["pan"]) > cam.FLIPPED_YAW:
+                            pan = -pan       # fallback when 04/27 is not reported
                     link.send(0x04, 0x01, cam.gimbal_stick(tilt, pan, self.pocket_model()), ADDR_GIMBAL, 0x00)
                     self._stick_on = True
                 elif self._stick_on:

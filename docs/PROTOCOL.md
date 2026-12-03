@@ -835,26 +835,30 @@ with older-generation session, mode, zoom and media details:
   Interleaved AAC audio packets use the same marker with `b9 == 0x24` (`0x11` is video) and must be skipped
   when assembling video access units.
 - **Capture modes, settings and telemetry**: no `00/99` topics and no `02/E1` (no Super Night mode). Switch
-  capture modes with `02/6A` / `02/6C` followed by `02/10` (`00` photo / panorama / timelapse, `01` video /
-  slow-mo / hyperlapse, `07` media download). Panorama uses `02/6A [07 80 02 00 00 00]` + `02/10 [00]`,
-  `02/6E` (`05` 180° 4-shot, `07` 3×3 9-shot), and `02/01 [07]` to shoot (reflected in `02/81[57]` = `07`
-  and `02/81[61]` = `05`/`07`). Live exposure (`iso`, `shutter`, `ev` at byte 6, `meter` at 47), colour
-  profile (`02/42`: `0x00` Normal, `0x34` D-Cinelike, read back at byte 31), timelapse/hyperlapse settings
-  (`75:81`), and live zoom factor (`89:91`, u16 / 100) push in `02/81`. 2.7K 16:9 uses resolution code `0x1F`
-  (`02/18` byte 2 = `1`); Slow-mo is 1080p 120/240 fps (conformed in-camera to 29.97 fps H.264 with no `.LRF`
-  proxy); photo formats (`02/12`) use size `4` (16 MP) and `5` (64 MP) in 4:3 (`0`) or 16:9 (`1`), and `02/16`
-  / `02/17` selects RAW (`00`), JPEG (`01`), or JPEG+RAW (`02`). Tap-to-focus sends `02/22 [02]` + 21-byte
-  `02/30` (`<x f32><y f32> 00×13`) with spot metering `02/68 [08]` + 20-byte `02/32` (`round(y*8)*12 +
-  round(x*12)` on a 12×8 grid). Glamour uses `02/8E` pid `0x0025` (12 bytes: byte 0 master `00`/`01`, bytes
-  1..6 six `0..100` sliders). Audio uses `02/8E` pid `0x0020` (`01` Mono, `02` Stereo), 10-byte `02/A0` GET
-  replies (`00` + 9 bytes), and 27-byte `02/9F` SETs (those 9 bytes zero-padded; Wind bit 0 of byte 2,
-  Audio Zoom bit 6 of byte 0, Direction All/Front/Front&Back in byte 2 `1x`/`3x`/`Bx`); `02/8E` `0x0038`
-  (Selfie Flip) answers `E3`.
+  capture modes with `02/6A` / `02/6C` followed by `02/10` (`00` photo / panorama / timelapse / motionlapse,
+  `01` video / HDR video / slow-mo / hyperlapse, `07` media download). HDR Video uses `02/6C [0C 00×15]` +
+  `02/10 [01]` (`02/81[73] = 0x0C`; `1080p`/`2.7K` at 24/25/30 fps). Panorama uses `02/6A [07 80 02 00 00 00]`
+  + `02/10 [00]`, `02/6E` (`05` 180° 4-shot, `07` 3×3 9-shot), and `02/01 [07]` to shoot (reflected in
+  `02/81[57]` = `07` and `02/81[61]` = `05`/`07`). Motionlapse waypoints pack into `02/6C` (`05 <05 wp1 | 09
+  wp2> 00 <interval_0.1s u16> <dur_s u16> 00 00 <04/05[8..9] i16> 00 00 <04/05[0..1] i16> 00`) and start/stop
+  with `02/01 [06]` / `[00]`. Live exposure (`iso`, `shutter`, `ev` at byte 6, `meter` at 47), colour profile
+  (`02/42`: `0x00` Normal, `0x34` D-Cinelike, read back at byte 31), timelapse/hyperlapse settings (`75:81`),
+  and live zoom factor (`89:91`, u16 / 100) push in `02/81`. 2.7K 16:9 uses resolution code `0x1F` (`02/18`
+  byte 2 = `1`; Hyperlapse sets byte 3 = `0x8A`); Slow-mo is 1080p 120/240 fps (conformed in-camera to
+  29.97 fps H.264 with no `.LRF` proxy); photo formats (`02/12`) use size `4` (16 MP) and `5` (64 MP) in 4:3
+  (`0`) or 16:9 (`1`), and `02/16` / `02/17` selects RAW `.DNG` (`00`), JPEG (`01`), or JPEG+RAW (`02`).
+  Tap-to-focus sends `02/22 [02]` + 21-byte `02/30` (`<x f32><y f32> 00×13`) with spot metering `02/68 [08]` +
+  20-byte `02/32` (`round(y*8)*12 + round(x*12)` on a 12×8 grid). Glamour uses `02/8E` pid `0x0025` (12 bytes:
+  byte 0 master `00`/`01`, bytes 1..6 six `0..100` sliders). Audio uses `02/8E` pid `0x0020` (`01` Mono, `02`
+  Stereo), 10-byte `02/A0` GET replies (`00` + 9 bytes), and 27-byte `02/9F` SETs (those 9 bytes zero-padded;
+  Wind bit 0 of byte 2, Audio Zoom bit 6 of byte 0, Direction All/Front/Front&Back in byte 2 `1x`/`3x`/`Bx`);
+  `02/8E` `0x0038` (Selfie Flip) answers `E3`.
 - **Gimbal, ActiveTrack and zoom**: `04/05` attitude is 45 bytes with the same pan/tilt/mode offsets and
   `@24..@39` `(x, w, y, z)` unit quaternion as the Pocket 3, and `04/27` pushes the same 5-byte facing flag
   (`@2 & 0x40`). Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV), and `[00 00]`
   (direction lock); when already in that base mode `04/4C` replies `0x06`, after which `04/50 [00 04 01 00|01]`
-  still switches between follow and tilt locked. ActiveTrack starts with 21-byte `02/A6` (`01 01 00 02 <id>` +
+  still switches between follow and tilt locked. Mimo's virtual joystick uses 8-byte `04/0C` (`<pitch_vel i16>
+  <roll_vel i16><yaw_vel i16> 81 00`, ±300). ActiveTrack starts with 21-byte `02/A6` (`01 01 00 02 <id>` +
   `<cx, cy, w, h: 4×f32>`), stops with 21 zero bytes, polls status via `02/A5 [00]`, and pushes the live box
   in 23-byte `02/89` (`01 00 00 00 00 a0 41` + `4×f32`). Zoom uses `02/34` → `0x01`: `08 00 00 <speed 1..9>
   <01 in, 00 out>` at ~20 Hz while moving, `08 00 00 00 00` to stop, and `09 00 00 00 00` to query current zoom
@@ -866,9 +870,10 @@ with older-generation session, mode, zoom and media details:
   - **List**: same `00/26` `list_payload`; `00/27` type `0x01` returns `<count u32><total_len u32>` followed
     by `count` fixed-size entries (67 bytes for request flag `0x0d`, 63 bytes for flag `0x00`; `e[17]` holds the
     trailing metadata length): `mtime u32`, `size u32`, `handle u32` = `folder<<16 | index`, `duration u16`,
-    `fps u8`, `res u8`, `type u8` (`0x00` photo, `0x03` video, `0x04` panorama group), favourite flag at byte
-    23 (photo) / 24 (video), `.LRF` proxy size u32 at `entry_size - 26` (offset 41 in 67-byte entries).
-    Acknowledge completion with `00/26` `4a 04 0e 10 <counter u32> 00 00 01 00 00 00`.
-  - **Files, thumbnails and `.LRF` proxies**: request with `00/26` `4a 20 30 10 <counter u32> 00 00 <handle u32> 01 00 <type u8> 00 <offset u32> <length u32> 00×22` (`type`: `0x00` full file, `0x01` ~10 KB grid thumbnail, `0x02` HD JPEG thumbnail, `0x12` `.LRF` proxy; panorama components use `00 00 00 <sub_index 1..N>` in bytes 14..17; supports arbitrary byte ranges). Data arrives as `00/27` type `0x21` chunks (`seq = 0` starts with a 13-byte header; `wlen & 0x1000` marks the last chunk). Acknowledge with `00/26` sub `0x24`, or abort with `4a 02 0f 10 <counter u32> 00 00 <seq u32> 00`. Slice large transfers (e.g. 1 MB) so 16-bit chunk `seq` never wraps.
+    `fps u8`, `res u8`, `type u8` (`0x00` `.JPG` photo, `0x01` `.DNG` RAW photo, `0x03` `.MP4` video, `0x04`
+    panorama group), favourite flag at byte 23 (photo) / 24 (video), `.LRF` proxy size u32 at `entry_size - 26`
+    (offset 41 in 67-byte entries). Acknowledge completion with `00/26` `4a 04 0e 10 <counter u32> 00 00 01 00
+    00 00`.
+  - **Files, thumbnails and `.LRF` proxies**: request with `00/26` `4a 20 30 10 <counter u32> 00 00 <handle u32> 01 00 <type u8> 00 <offset u32> <length u32> 00×22` (`type`: `0x00` full `.MP4`/`.JPG`/`.DNG`, `0x01` compact grid thumbnail, `0x02` HD JPEG thumbnail, `0x12` `.LRF` proxy; panorama components use `00 00 00 <sub_index 1..N>` in bytes 14..17; supports arbitrary byte ranges). Data arrives as `00/27` type `0x21` chunks (`seq = 0` starts with a 13-byte header; `wlen & 0x1000` marks the last chunk). Acknowledge with `00/26` sub `0x24`, or abort with `4a 02 0f 10 <counter u32> 00 00 <seq u32> 00`. Slice large transfers (e.g. 1 MB) so 16-bit chunk `seq` never wraps.
   - **Favourite and delete**: `02/BF` uses byte 1 for On/Off (`01 <01|00> <handle u32> <counter u32> 00 01 00 00 00`, reply `00 00`) and updates manifest byte 23 (photo) or 24 (video). Delete (`00/28`) requires media mode `02/10 [07]` (returns `E4` outside media mode) and omits Nano/Pocket 3's trailing `01 01 00 00` (`1 + 4*N + 9` bytes: `<N u8> <handles u32[]> <counter u32> 00 <N u32>`, reply `00 00`; Nano/Pocket 3's 18-byte single-file payload returns `E1`).
 - **USB-C**: enumerates as a single-interface USB Mass Storage device (`VID 0x070A`, `PID 0x4026`, class `08/06/50`) with no UVC webcam or control interface.

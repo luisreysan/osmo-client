@@ -170,9 +170,9 @@ def parse_pocket2_manifest(data: bytes) -> list[dict]:
         e = data[8 + i * entry_size: 8 + (i + 1) * entry_size]
         mtime, size, handle, duration = struct.unpack_from("<IIIH", e, 0)
         fps_code, res_code, type_byte = e[14], e[15], e[16]
-        kind = FILE_TYPES.get(type_byte) or ("video" if duration else "photo")
+        kind = FILE_TYPES.get(type_byte) or ("photo" if type_byte in (0x01, 0x04) else ("video" if duration else "photo"))
         folder, index = handle >> 16, handle & 0xFFFF
-        ext = "MP4" if kind == "video" else "JPG"
+        ext = "MP4" if kind == "video" else ("DNG" if type_byte == 0x01 else "JPG")
         stem = f"DJI_{index:04d}"
         name = f"{stem}.{ext}"
         lrf_size = struct.unpack_from("<I", e, lrf_offset)[0] if kind == "video" else None

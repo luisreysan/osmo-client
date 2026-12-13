@@ -248,7 +248,11 @@ def start_server(app: App, port: int) -> ThreadingHTTPServer:
                 if mode is None:
                     self._bad("expected auto or manual")
                 else:
-                    self._json(app.set_setting(0x1E, bytes((mode, 0))))
+                    result = app.set_setting(0x1E, bytes((mode, 0)))
+                    if mode == cam.EXPOSURE_MODES["manual"] and result.get("reply") == "e3":
+                        # seen on an Osmo Nano: Manual is refused until Pro is switched on on the camera itself
+                        result["error"] = "the camera refused Manual: switch on Pro on the camera's screen, then try again"
+                    self._json(result)
             elif path.startswith("/api/iso/"):
                 code = self._tail_int()
                 if code not in [o["code"] for o in exposure_options(app)["iso"]]:

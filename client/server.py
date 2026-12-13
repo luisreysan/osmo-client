@@ -204,7 +204,11 @@ def start_server(app: App, port: int) -> ThreadingHTTPServer:
         def _stream(self, source=app) -> None:
             """Live view as MJPEG (the active camera's, or a Multiview tile's)."""
             self.send_response(200)
-            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            # The monitoring tools read the same bytes with fetch(); Safari fails such a read on a
+            # multipart/x-mixed-replace response ("Load failed"), so they get it as plain bytes.
+            tools = self.path.split("?", 1)[-1].startswith("tools")
+            self.send_header("Content-Type", "application/octet-stream" if tools
+                             else "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             last = -1
